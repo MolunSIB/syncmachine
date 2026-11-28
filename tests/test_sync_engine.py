@@ -1,1 +1,260 @@
 """Тесты клиента Syncthing API на фейковом сервере (шаг 6)."""
+
+from __future__ import annotations
+
+import pytest
+import requests
+
+from core.config import SyncthingConfig
+from core.errors import SyncEngineError
+from core.sync_engine import (
+    FolderType,
+    SyncState,
+    SyncthingClient,
+    SyncthingFolder,
+    normalize_device_id,
+)
+from tests.fakes.fake_syncthing import DEFAULT_DEVICE_ID, FakeSyncthing
+
+REMOTE_DEVICE = "-".join(["BBBBBBB"] * 8)
+FOLDER_ID = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.fixture
+def fake() -> FakeSyncthing:
+    """Пустой фейковый Syncthing."""
+    return FakeSyncthing()
+
+
+@pytest.fixture
+def client(fake: FakeSyncthing) -> SyncthingClient:
+    """Клиент, работающий с фейковым Syncthing."""
+    config = SyncthingConfig(url="http://127.0.0.1:8384", api_key="test-key", timeout=5)
+    return SyncthingClient(config, session=fake)
+
+
+class FailingSession:
+    """Сессия, которая всегда падает заданным исключением."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def request(self, *args: object, **kwargs: object) -> None:
+        raise self._error
+
+
+def test_my_device_id(client: SyncthingClient) -> None:
+    """Клиент читает собственный device ID."""
+    assert client.my_device_id() == DEFAULT_DEVICE_ID
+
+
+def test_api_key_header_is_sent(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Каждый запрос содержит X-API-Key."""
+    client.my_device_id()
+    assert fake.requests
+    assert all(item["headers"]["X-API-Key"] == "test-key" for item in fake.requests)
+
+
+def test_list_folders_empty(client: SyncthingClient) -> None:
+    """Пустой Syncthing отдаёт пустой список."""
+    assert client.list_folders() == []
+
+
+def test_ensure_folder_includes_self_and_remote(
+    client: SyncthingClient, fake: FakeSyncthing
+) -> None:
+    """Новая папка содержит локальное устройство и пира."""
+    folder = client.ensure_folder(
+        FOLDER_ID,
+        "Сервер",
+        "D:/mc",
+        FolderType.SEND_ONLY,
+        (REMOTE_DEVICE,),
+    )
+    assert folder.devices == (DEFAULT_DEVICE_ID, REMOTE_DEVICE)
+    stored = fake.folders[FOLDER_ID]
+    assert stored["type"] == "sendonly"
+    assert stored["devices"] == [
+        {"deviceID": DEFAULT_DEVICE_ID},
+        {"deviceID": REMOTE_DEVICE},
+    ]
+
+
+def test_upsert_patches_existing_folder(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Обновление не стирает незнакомые Syncthing поля."""
+    fake.folders[FOLDER_ID] = {
+        "id": FOLDER_ID,
+        "label": "old",
+        "path": "D:/old",
+        "type": "sendreceive",
+        "devices": [{"deviceID": DEFAULT_DEVICE_ID}],
+        "versioning": {"type": "simple"},
+    }
+
+    client.ensure_folder(FOLDER_ID, "new", "D:/new", FolderType.SEND_ONLY, ())
+    stored = fake.folders[FOLDER_ID]
+    assert stored["label"] == "new"
+    assert stored["type"] == "sendonly"
+    assert stored["versioning"] == {"type": "simple"}
+
+
+def test_get_missing_folder_returns_none(client: SyncthingClient) -> None:
+    """Отсутствующая папка — это None, а не исключение."""
+    assert client.get_folder(FOLDER_ID) is None
+
+
+def test_remove_folder_is_idempotent(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Повторное удаление не падает."""
+    client.ensure_folder(FOLDER_ID, "Сервер", "D:/mc", FolderType.SEND_ONLY, ())
+    client.remove_folder(FOLDER_ID)
+    client.remove_folder(FOLDER_ID)
+    assert FOLDER_ID not in fake.folders
+
+
+def test_ensure_device_creates_and_renames(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Устройство создаётся один раз, имя обновляется."""
+    client.ensure_device(REMOTE_DEVICE, "PC-1")
+    client.ensure_device(REMOTE_DEVICE, "PC-2")
+    assert len(fake.devices) == 1
+    assert fake.devices[REMOTE_DEVICE]["name"] == "PC-2"
+
+
+def test_list_devices(client: SyncthingClient) -> None:
+    """Список устройств читается из конфигурации."""
+    client.ensure_device(REMOTE_DEVICE, "PC-1")
+    devices = client.list_devices()
+    assert [device.device_id for device in devices] == [REMOTE_DEVICE]
+    assert devices[0].name == "PC-1"
+
+
+@pytest.mark.parametrize(
+    ("state", "need_bytes", "errors", "expected"),
+    [
+        ("idle", 0, 0, SyncState.UP_TO_DATE),
+        ("syncing", 100, 0, SyncState.SYNCING),
+        ("scanning", 0, 0, SyncState.SYNCING),
+        ("idle", 100, 0, SyncState.OUT_OF_SYNC),
+        ("error", 0, 0, SyncState.ERROR),
+        ("idle", 0, 1, SyncState.ERROR),
+    ],
+)
+def test_folder_status_mapping(
+    client: SyncthingClient,
+    fake: FakeSyncthing,
+    state: str,
+    need_bytes: int,
+    errors: int,
+    expected: SyncState,
+) -> None:
+    """Состояния Syncthing переводятся в статусы приложения."""
+    fake.folders[FOLDER_ID] = {"id": FOLDER_ID, "path": "D:/mc", "devices": []}
+    fake.folder_states[FOLDER_ID] = {
+        "state": state,
+        "needBytes": need_bytes,
+        "errors": errors,
+    }
+    assert client.folder_status(FOLDER_ID).app_state() is expected
+
+
+def test_folder_status_error_message(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Текст ошибки Syncthing делает статус ошибочным."""
+    fake.folders[FOLDER_ID] = {"id": FOLDER_ID, "path": "D:/mc", "devices": []}
+    fake.folder_states[FOLDER_ID] = {"state": "idle", "error": "нет места"}
+    assert client.folder_status(FOLDER_ID).app_state() is SyncState.ERROR
+
+
+def test_folder_status_missing_raises(client: SyncthingClient) -> None:
+    """Статус неизвестной папки — ошибка."""
+    with pytest.raises(SyncEngineError, match="HTTP 404"):
+        client.folder_status("ffffffffffffffffffffffffffffffff")
+
+
+def test_connections(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Подключения устройств читаются из system/connections."""
+    fake.connections = {
+        DEFAULT_DEVICE_ID: {"connected": True},
+        REMOTE_DEVICE: {"connected": False},
+    }
+    assert client.connections() == {DEFAULT_DEVICE_ID: True, REMOTE_DEVICE: False}
+    assert client.is_device_connected(REMOTE_DEVICE) is False
+
+
+def test_bad_api_key(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Неверный ключ даёт понятное сообщение."""
+    fake.api_key = "other"
+    with pytest.raises(SyncEngineError, match="API-ключ"):
+        client.my_device_id()
+
+
+def test_http_error_contains_status(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """HTTP-ошибка содержит код и тело ответа."""
+    fake.fail_status = 500
+    with pytest.raises(SyncEngineError, match="HTTP 500"):
+        client.my_device_id()
+
+
+def test_connection_error_message() -> None:
+    """Недоступный Syncthing объясняется по-русски."""
+    config = SyncthingConfig(url="http://127.0.0.1:1", api_key="key")
+    client = SyncthingClient(config, session=FailingSession(requests.ConnectionError("refused")))
+    with pytest.raises(SyncEngineError, match="недоступен"):
+        client.my_device_id()
+
+
+def test_timeout_message() -> None:
+    """Таймаут объясняется по-русски."""
+    config = SyncthingConfig(url="http://127.0.0.1:1", api_key="key", timeout=2)
+    client = SyncthingClient(config, session=FailingSession(requests.Timeout("slow")))
+    with pytest.raises(SyncEngineError, match="не ответил"):
+        client.my_device_id()
+
+
+def test_is_available(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Проверка доступности не выбрасывает исключение."""
+    assert client.is_available() is True
+    fake.fail_status = 500
+    assert client.is_available() is False
+
+
+def test_device_id_normalization() -> None:
+    """Device ID принимается без дефисов и в нижнем регистре."""
+    compact = REMOTE_DEVICE.replace("-", "").lower()
+    assert normalize_device_id(compact) == REMOTE_DEVICE
+    with pytest.raises(SyncEngineError, match="device ID"):
+        normalize_device_id("not-a-device")
+
+
+def test_invalid_folder_id(client: SyncthingClient) -> None:
+    """Идентификатор папки с разделителем пути запрещён."""
+    with pytest.raises(SyncEngineError, match="идентификатор папки"):
+        client.get_folder("bad/id")
+
+
+def test_bad_folder_type() -> None:
+    """Неизвестный тип папки отклоняется."""
+    with pytest.raises(SyncEngineError, match="неизвестный тип"):
+        SyncthingFolder.from_dict(
+            {"id": FOLDER_ID, "path": "D:/mc", "type": "weird", "devices": []}
+        )
+
+
+def test_empty_devices_rejected() -> None:
+    """Папка без устройств не создаётся."""
+    folder = SyncthingFolder(
+        id=FOLDER_ID,
+        label="x",
+        path="D:/mc",
+        type=FolderType.SEND_ONLY,
+        devices=(),
+    )
+    with pytest.raises(SyncEngineError, match="ни одного устройства"):
+        folder.validate()
+
+
+def test_scan_folder(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Сканирование вызывает нужный эндпоинт."""
+    client.scan_folder(FOLDER_ID)
+    last = fake.requests[-1]
+    assert last["method"] == "POST"
+    assert last["path"] == "/rest/db/scan"
+    assert last["query"]["folder"] == [FOLDER_ID]
