@@ -9,10 +9,8 @@ MAC-адрес не используется: он не нужен для выв
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import os
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,6 +18,7 @@ from pathlib import Path
 
 from core import paths
 from core.errors import IdentityError
+from core.jsonio import read_json, write_json_atomic
 from core.security import (
     generate_keypair,
     private_key_from_b64,
@@ -139,14 +138,11 @@ def load_identity(path: Path | None = None) -> Identity:
     """Читает и проверяет identity.json."""
     target = path or paths.identity_path()
     try:
-        raw = target.read_text(encoding="utf-8")
+        data = read_json(target)
     except FileNotFoundError as exc:
         raise IdentityError(f"Файл идентификации не найден: {target}") from exc
     except OSError as exc:
         raise IdentityError(f"Не удалось прочитать файл {target}: {exc}") from exc
-
-    try:
-        data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise IdentityError("Файл идентификации повреждён: это не корректный JSON.") from exc
     return Identity.from_dict(data)
@@ -156,20 +152,10 @@ def save_identity(identity: Identity, path: Path | None = None) -> Path:
     """Атомарно сохраняет identity.json и возвращает путь к файлу."""
     identity.validate()
     target = path or paths.identity_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(identity.to_dict(), ensure_ascii=False, indent=2) + "\n"
-
-    temporary = target.with_name(f".{target.name}.tmp")
     try:
-        temporary.write_text(payload, encoding="utf-8")
-        if os.name == "posix":
-            os.chmod(temporary, 0o600)
-        os.replace(temporary, target)
+        return write_json_atomic(target, identity.to_dict(), private=True)
     except OSError as exc:
-        with contextlib.suppress(OSError):
-            temporary.unlink(missing_ok=True)
         raise IdentityError(f"Не удалось сохранить файл {target}: {exc}") from exc
-    return target
 
 
 def load_or_create(path: Path | None = None) -> Identity:
