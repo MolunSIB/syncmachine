@@ -134,6 +134,11 @@ def login_from_public_key(public_key_b64: str) -> str:
     return public_key_fingerprint(public_key_from_b64(public_key_b64), LOGIN_LENGTH)
 
 
+def is_valid_login(login: str) -> bool:
+    """Проверяет формат логина: 16 строчных шестнадцатеричных символов."""
+    return _LOGIN_PATTERN.fullmatch(login) is not None
+
+
 def load_identity(path: Path | None = None) -> Identity:
     """Читает и проверяет identity.json."""
     target = path or paths.identity_path()

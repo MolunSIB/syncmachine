@@ -13,6 +13,7 @@ from core.identity import (
     LOGIN_LENGTH,
     Identity,
     generate_identity,
+    is_valid_login,
     load_identity,
     load_or_create,
     login_from_public_key,
@@ -41,6 +42,14 @@ def test_login_rejects_garbage_key() -> None:
     """Нечитаемый ключ даёт понятную ошибку, а не трейсбек."""
     with pytest.raises(IdentityError):
         login_from_public_key("это не ключ")
+
+
+def test_login_format_helper() -> None:
+    """Проверка формата логина согласована с генерацией."""
+    identity = generate_identity()
+    assert is_valid_login(identity.login)
+    assert not is_valid_login("XYZ")
+    assert not is_valid_login(identity.login.upper())
 
 
 def test_save_and_load_roundtrip(tmp_path: Path) -> None:
