@@ -1,4 +1,41 @@
-"""Доменные исключения с сообщениями, готовыми к показу в UI.
+"""Доменные исключения приложения.
 
-Реализация — шаг 2.
+Сообщения сразу пригодны для показа в UI: без технического шума и на русском.
 """
+
+from __future__ import annotations
+
+
+class SyncMachineError(Exception):
+    """Базовая ошибка SyncMachine."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+
+class IdentityError(SyncMachineError):
+    """Файл идентификации отсутствует, повреждён или подменён."""
+
+
+class ConfigError(SyncMachineError):
+    """Конфигурация не читается или содержит недопустимые значения."""
+
+
+class SyncEngineError(SyncMachineError):
+    """Syncthing недоступен или вернул ошибку."""
+
+
+class PluginError(SyncMachineError):
+    """Плагин не загрузился или нарушил контракт."""
+
+
+class ManifestError(SyncMachineError):
+    """Манифест папки не удалось построить или сравнить."""
+
+
+class TrustError(SyncMachineError):
+    """Операция с пиром противоречит правилам доверия."""
