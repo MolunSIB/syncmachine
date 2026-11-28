@@ -4,7 +4,7 @@
 приложение управляет папками, пирами, доверием и расширениями. Minecraft —
 первый плагин, а не часть ядра.
 
-> Статус: **шаг 4 из 15** — реализована конфигурация.
+> Статус: **шаг 5 из 15** — реализован манифест папок и кэш хэшей.
 
 ## Требования
 
@@ -39,7 +39,7 @@ tests/           pytest; tests/fakes — фейковый Syncthing API
 | 2 | `core/identity.py`, `paths`, `security`, `logging` + тесты | готово |
 | 3 | `core/peer_store.py`, `core/jsonio.py` + тесты | готово |
 | 4 | `core/config.py` + тесты | готово |
-| 5 | `core/manifest.py` | ожидает |
+| 5 | `core/manifest.py` + тесты | готово |
 | 6 | `core/sync_engine.py` | ожидает |
 | 7 | `core/plugin_base.py`, `core/plugin_registry.py` | ожидает |
 | 8 | `core/checks.py` | ожидает |

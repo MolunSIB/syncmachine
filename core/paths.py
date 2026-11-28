@@ -51,6 +51,16 @@ def logs_dir() -> Path:
     return app_home() / "logs"
 
 
+def cache_dir() -> Path:
+    """Каталог локальных кэшей (хеши манифестов и прочее)."""
+    return app_home() / "cache"
+
+
+def manifest_cache_path(folder_id: str) -> Path:
+    """Путь к кэшу хешей конкретной папки."""
+    return cache_dir() / "manifests" / f"{folder_id}.json"
+
+
 def app_log_path() -> Path:
     """Путь к основному логу приложения."""
     return logs_dir() / "app.log"
