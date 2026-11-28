@@ -1,0 +1,29 @@
+# Виртуальные окружения
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Данные приложения (создаются во время работы, содержат приватный ключ)
+identity.json
+config.json
+peer_store.json
+*.log
+
+# Инструменты
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Редакторы и ОС
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
