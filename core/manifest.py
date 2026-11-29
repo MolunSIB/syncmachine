@@ -29,9 +29,9 @@ HASH_ALGORITHM = "sha256"
 CHUNK_SIZE = 1024 * 1024
 
 DEFAULT_EXCLUDES: tuple[str, ...] = (
-    "session.lock",
-    "logs/*",
-    "crash-reports/*",
+    ".stfolder",
+    ".stversions",
+    ".stignore",
 )
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")

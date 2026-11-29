@@ -18,6 +18,7 @@ from core.manifest import (
     build_manifest,
     compare_manifests,
 )
+from plugins.minecraft.plugin import MINECRAFT_EXCLUDES
 
 
 def write_file(path: Path, content: str) -> None:
@@ -58,7 +59,7 @@ def test_empty_folder(tmp_path: Path) -> None:
 
 
 def test_excludes_service_files(tmp_path: Path) -> None:
-    """session.lock, logs и crash-reports не попадают в манифест."""
+    """Исключения плагина не попадают в манифест."""
     root = tmp_path / "root"
     write_file(root / "server.jar", "jar")
     write_file(root / "session.lock", "lock")
@@ -66,8 +67,20 @@ def test_excludes_service_files(tmp_path: Path) -> None:
     write_file(root / "logs" / "latest.log", "log")
     write_file(root / "crash-reports" / "crash.txt", "crash")
 
-    manifest = build_manifest(root)
+    manifest = build_manifest(root, excludes=MINECRAFT_EXCLUDES)
     assert set(manifest.entries) == {"server.jar"}
+
+
+def test_excludes_syncthing_service_files(tmp_path: Path) -> None:
+    """Служебные файлы Syncthing не попадают в манифест по умолчанию."""
+    root = tmp_path / "root"
+    write_file(root / "world" / "level.dat", "data")
+    write_file(root / ".stfolder" / "marker", "")
+    write_file(root / ".stversions" / "old.dat", "old")
+    write_file(root / ".stignore", "*.tmp")
+
+    manifest = build_manifest(root)
+    assert set(manifest.entries) == {"world/level.dat"}
 
 
 def test_digest_ignores_mtime(tmp_path: Path) -> None:
