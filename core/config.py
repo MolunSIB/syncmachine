@@ -18,6 +18,7 @@ from typing import Any
 
 from core import paths
 from core.errors import ConfigError
+from core.i18n import tr
 from core.identity import is_valid_login
 from core.jsonio import read_json, write_json_atomic
 
@@ -45,9 +46,9 @@ class SyncthingConfig:
     def validate(self) -> None:
         """Проверяет URL и таймаут."""
         if not self.url.startswith(("http://", "https://")):
-            raise ConfigError("URL Syncthing должен начинаться с http:// или https://.")
+            raise ConfigError(tr("error.config.url_invalid"))
         if self.timeout <= 0:
-            raise ConfigError("Таймаут Syncthing должен быть положительным числом.")
+            raise ConfigError(tr("error.config.timeout_invalid"))
 
     def to_dict(self) -> dict[str, object]:
         return {"url": self.url, "api_key": self.api_key, "timeout": self.timeout}
@@ -55,17 +56,17 @@ class SyncthingConfig:
     @classmethod
     def from_dict(cls, data: object) -> SyncthingConfig:
         if not isinstance(data, Mapping):
-            raise ConfigError("Раздел syncthing должен быть JSON-объектом.")
+            raise ConfigError(tr("error.config.syncthing_not_object"))
 
         url = data.get("url", DEFAULT_SYNCTHING_URL)
         api_key = data.get("api_key", "")
         timeout = data.get("timeout", DEFAULT_TIMEOUT)
         if not isinstance(url, str):
-            raise ConfigError("Поле syncthing.url должно быть строкой.")
+            raise ConfigError(tr("error.config.syncthing_url_not_string"))
         if not isinstance(api_key, str):
-            raise ConfigError("Поле syncthing.api_key должно быть строкой.")
+            raise ConfigError(tr("error.config.syncthing_api_key_not_string"))
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise ConfigError("Поле syncthing.timeout должно быть числом.")
+            raise ConfigError(tr("error.config.syncthing_timeout_not_number"))
 
         config = cls(url=url, api_key=api_key, timeout=float(timeout))
         config.validate()
@@ -86,27 +87,30 @@ class FolderConfig:
     def validate(self) -> None:
         """Проверяет идентификатор, путь, пиров и плагины."""
         if not _FOLDER_ID_PATTERN.fullmatch(self.folder_id):
-            raise ConfigError(
-                f"Некорректный folder_id «{self.folder_id}»: ожидаются 32 hex-символа."
-            )
+            raise ConfigError(tr("error.config.folder_id_invalid", folder_id=self.folder_id))
         if not self.label.strip():
-            raise ConfigError("Имя папки не может быть пустым.")
+            raise ConfigError(tr("error.config.label_empty"))
         if not os.path.isabs(os.path.expanduser(self.path)):
-            raise ConfigError(f"Путь папки должен быть абсолютным: {self.path}")
+            raise ConfigError(tr("error.config.path_not_absolute", path=self.path))
 
         for login in self.peers:
             if not is_valid_login(login):
-                raise ConfigError(f"Некорректный логин пира «{login}» в папке {self.label}.")
+                raise ConfigError(
+                    tr("error.config.peer_login_invalid", login=login, label=self.label)
+                )
         if len(set(self.peers)) != len(self.peers):
-            raise ConfigError(f"В папке {self.label} один и тот же пир указан дважды.")
+            raise ConfigError(tr("error.config.peer_duplicate", label=self.label))
 
         for plugin_id in self.plugins:
             if not _PLUGIN_ID_PATTERN.fullmatch(plugin_id):
-                raise ConfigError(f"Некорректный идентификатор плагина «{plugin_id}».")
+                raise ConfigError(tr("error.config.plugin_id_invalid", plugin_id=plugin_id))
         if len(set(self.plugins)) != len(self.plugins):
-            raise ConfigError(f"В папке {self.label} один и тот же плагин указан дважды.")
+            raise ConfigError(tr("error.config.plugin_duplicate", label=self.label))
 
-        _validate_plugin_settings(self.plugin_settings, f"папки {self.label}")
+        _validate_plugin_settings(
+            self.plugin_settings,
+            tr("context.folder", label=self.label),
+        )
 
     def path_key(self) -> str:
         """Ключ для сравнения путей без учёта регистра на Windows."""
@@ -126,14 +130,15 @@ class FolderConfig:
     @classmethod
     def from_dict(cls, data: object) -> FolderConfig:
         if not isinstance(data, Mapping):
-            raise ConfigError("Запись папки повреждена: ожидался JSON-объект.")
+            raise ConfigError(tr("error.config.folder_record_corrupt"))
 
+        folder_context = tr("context.folder_generic")
         folder = cls(
-            folder_id=_require_str(data, "folder_id", "папки"),
-            label=_require_str(data, "label", "папки"),
-            path=_require_str(data, "path", "папки"),
-            peers=tuple(_optional_str_list(data, "peers", "папки")),
-            plugins=tuple(_optional_str_list(data, "plugins", "папки")),
+            folder_id=_require_str(data, "folder_id", folder_context),
+            label=_require_str(data, "label", folder_context),
+            path=_require_str(data, "path", folder_context),
+            peers=tuple(_optional_str_list(data, "peers", folder_context)),
+            plugins=tuple(_optional_str_list(data, "plugins", folder_context)),
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
         )
         folder.validate()
@@ -154,15 +159,22 @@ class AppConfig:
         """Проверяет версию, Syncthing, плагины и уникальность папок."""
         if self.version != CONFIG_VERSION:
             raise ConfigError(
-                f"Неподдерживаемая версия конфигурации: {self.version}. Ожидается {CONFIG_VERSION}."
+                tr(
+                    "error.config.version_unsupported",
+                    version=self.version,
+                    expected=CONFIG_VERSION,
+                )
             )
         self.syncthing.validate()
         if self.syncmeta_dir is not None:
             if not isinstance(self.syncmeta_dir, str) or not self.syncmeta_dir.strip():
-                raise ConfigError("Директория _syncmeta должна быть непустой строкой.")
+                raise ConfigError(tr("error.config.syncmeta_dir_empty"))
             if not os.path.isabs(os.path.expanduser(self.syncmeta_dir)):
-                raise ConfigError("Директория _syncmeta должна быть абсолютным путём.")
-        _validate_plugin_settings(self.plugin_settings, "глобальных настроек")
+                raise ConfigError(tr("error.config.syncmeta_dir_not_absolute"))
+        _validate_plugin_settings(
+            self.plugin_settings,
+            tr("context.global_settings"),
+        )
         _validate_folders(self.folders)
 
     def get_folder(self, folder_id: str) -> FolderConfig | None:
@@ -208,23 +220,27 @@ class AppConfig:
     @classmethod
     def from_dict(cls, data: object) -> AppConfig:
         if not isinstance(data, Mapping):
-            raise ConfigError("Файл config.json повреждён: ожидался JSON-объект.")
+            raise ConfigError(tr("error.config.config_not_object"))
 
         version = data.get("version")
         if isinstance(version, bool) or not isinstance(version, int):
-            raise ConfigError("В config.json отсутствует числовое поле version.")
+            raise ConfigError(tr("error.config.version_missing"))
         if version != CONFIG_VERSION:
             raise ConfigError(
-                f"Неподдерживаемая версия конфигурации: {version}. Ожидается {CONFIG_VERSION}."
+                tr(
+                    "error.config.version_unsupported",
+                    version=version,
+                    expected=CONFIG_VERSION,
+                )
             )
 
         syncmeta_dir = data.get("syncmeta_dir")
         if syncmeta_dir is not None and not isinstance(syncmeta_dir, str):
-            raise ConfigError("Поле syncmeta_dir должно быть строкой или null.")
+            raise ConfigError(tr("error.config.syncmeta_dir_not_string"))
 
         raw_folders = data.get("folders", [])
         if not isinstance(raw_folders, list):
-            raise ConfigError("Поле folders должно быть списком.")
+            raise ConfigError(tr("error.config.folders_not_list"))
 
         config = cls(
             syncthing=SyncthingConfig.from_dict(data.get("syncthing", {})),
@@ -243,11 +259,11 @@ def load_config(path: Path | None = None) -> AppConfig:
     try:
         data = read_json(target)
     except FileNotFoundError as exc:
-        raise ConfigError(f"Файл конфигурации не найден: {target}") from exc
+        raise ConfigError(tr("error.config.file_not_found", path=target)) from exc
     except OSError as exc:
-        raise ConfigError(f"Не удалось прочитать {target}: {exc}") from exc
+        raise ConfigError(tr("error.config.file_read", path=target, error=exc)) from exc
     except json.JSONDecodeError as exc:
-        raise ConfigError("Файл config.json повреждён: это не корректный JSON.") from exc
+        raise ConfigError(tr("error.config.json_invalid")) from exc
     return AppConfig.from_dict(data)
 
 
@@ -258,7 +274,7 @@ def save_config(config: AppConfig, path: Path | None = None) -> Path:
     try:
         return write_json_atomic(target, config.to_dict(), private=True)
     except OSError as exc:
-        raise ConfigError(f"Не удалось сохранить {target}: {exc}") from exc
+        raise ConfigError(tr("error.config.file_save", path=target, error=exc)) from exc
 
 
 def load_or_create_config(path: Path | None = None) -> AppConfig:
@@ -277,12 +293,12 @@ def _validate_folders(folders: list[FolderConfig]) -> None:
     for folder in folders:
         folder.validate()
         if folder.folder_id in seen_ids:
-            raise ConfigError(f"Папка с folder_id {folder.folder_id} указана дважды.")
+            raise ConfigError(tr("error.config.folder_id_duplicate", folder_id=folder.folder_id))
         seen_ids.add(folder.folder_id)
 
         key = folder.path_key()
         if key in seen_paths:
-            raise ConfigError(f"Путь {folder.path} указан у двух папок.")
+            raise ConfigError(tr("error.config.path_duplicate", path=folder.path))
         seen_paths.add(key)
 
 
@@ -292,22 +308,30 @@ def _validate_plugin_settings(
 ) -> None:
     for plugin_id, values in settings.items():
         if not _PLUGIN_ID_PATTERN.fullmatch(plugin_id):
-            raise ConfigError(f"Некорректный идентификатор плагина «{plugin_id}» в {context}.")
+            raise ConfigError(
+                tr("error.config.plugin_settings_invalid", plugin_id=plugin_id, context=context)
+            )
         if not isinstance(values, Mapping):
-            raise ConfigError(f"Настройки плагина «{plugin_id}» в {context} должны быть объектом.")
+            raise ConfigError(
+                tr(
+                    "error.config.plugin_settings_not_object",
+                    plugin_id=plugin_id,
+                    context=context,
+                )
+            )
 
 
 def _require_str(data: Mapping[str, object], key: str, context: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"В настройках {context} отсутствует поле «{key}».")
+        raise ConfigError(tr("error.config.field_missing", context=context, key=key))
     return value
 
 
 def _optional_str_list(data: Mapping[str, object], key: str, context: str) -> list[str]:
     value = data.get(key, [])
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise ConfigError(f"Поле «{key}» в настройках {context} должно быть списком строк.")
+        raise ConfigError(tr("error.config.field_str_list", key=key, context=context))
     return list(value)
 
 
@@ -317,11 +341,11 @@ def _optional_plugin_settings(
 ) -> dict[str, dict[str, Any]]:
     value = data.get(key, {})
     if not isinstance(value, Mapping):
-        raise ConfigError(f"Поле «{key}» должно быть JSON-объектом.")
+        raise ConfigError(tr("error.config.plugin_settings_field_not_object", key=key))
 
     result: dict[str, dict[str, Any]] = {}
     for plugin_id, settings in value.items():
         if not isinstance(plugin_id, str) or not isinstance(settings, Mapping):
-            raise ConfigError(f"Настройки плагина в поле «{key}» повреждены.")
+            raise ConfigError(tr("error.config.plugin_settings_corrupt", key=key))
         result[plugin_id] = dict(settings)
     return result

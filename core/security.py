@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from core.errors import IdentityError
+from core.i18n import tr
 
 
 def canonical_json(data: Any) -> bytes:
@@ -62,7 +63,7 @@ def private_key_from_b64(value: str) -> Ed25519PrivateKey:
     try:
         return Ed25519PrivateKey.from_private_bytes(raw)
     except ValueError as exc:
-        raise IdentityError("Приватный ключ повреждён: неверная длина или формат.") from exc
+        raise IdentityError(tr("error.security.private_key_corrupt")) from exc
 
 
 def public_key_from_b64(value: str) -> Ed25519PublicKey:
@@ -71,7 +72,7 @@ def public_key_from_b64(value: str) -> Ed25519PublicKey:
     try:
         return Ed25519PublicKey.from_public_bytes(raw)
     except ValueError as exc:
-        raise IdentityError("Публичный ключ повреждён: неверная длина или формат.") from exc
+        raise IdentityError(tr("error.security.public_key_corrupt")) from exc
 
 
 def sign_bytes(payload: bytes, private_key: Ed25519PrivateKey) -> str:
@@ -105,4 +106,4 @@ def _decode_b64(value: str, field_name: str) -> bytes:
     try:
         return base64.urlsafe_b64decode(value.encode("ascii"))
     except ValueError as exc:
-        raise IdentityError(f"Поле «{field_name}» повреждено: ожидалась строка base64url.") from exc
+        raise IdentityError(tr("error.security.field_invalid", key=field_name)) from exc

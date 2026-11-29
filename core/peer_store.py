@@ -17,6 +17,7 @@ from pathlib import Path
 
 from core import paths
 from core.errors import IdentityError, TrustError
+from core.i18n import tr
 from core.identity import login_from_public_key
 from core.jsonio import read_json, write_json_atomic
 from core.logging_setup import log_audit
@@ -61,15 +62,15 @@ class Peer:
     def validate(self) -> None:
         """Проверяет целостность записи и инвариант доверия."""
         if self.status is PeerStatus.TRUSTED and not self.trusted:
-            raise TrustError(f"Пир {self.login}: статус trusted не соответствует флагу доверия.")
+            raise TrustError(tr("error.peer.trust_mismatch", login=self.login))
         if self.status is not PeerStatus.TRUSTED and self.trusted:
             raise TrustError(
-                f"Пир {self.login}: флаг доверия не соответствует статусу {self.status}."
+                tr("error.peer.trust_status_mismatch", login=self.login, status=self.status)
             )
         if not _login_matches_key(self.login, self.public_key):
-            raise TrustError(f"Пир {self.login}: логин не соответствует публичному ключу.")
+            raise TrustError(tr("error.peer.login_key_mismatch", login=self.login))
         if not self.hostname.strip():
-            raise TrustError(f"Пир {self.login}: пустое имя компьютера.")
+            raise TrustError(tr("error.peer.hostname_empty", login=self.login))
 
     def to_dict(self) -> dict[str, object]:
         """Представление для peer_store.json."""
@@ -89,19 +90,19 @@ class Peer:
     def from_dict(cls, data: object) -> Peer:
         """Собирает запись пира и сразу проверяет её."""
         if not isinstance(data, Mapping):
-            raise TrustError("Запись пира повреждена: ожидался JSON-объект.")
+            raise TrustError(tr("error.peer.record_not_object"))
 
         raw_status = data.get("status", PeerStatus.PENDING.value)
         if not isinstance(raw_status, str):
-            raise TrustError("Поле status пира должно быть строкой.")
+            raise TrustError(tr("error.peer.status_not_string"))
         try:
             status = PeerStatus(raw_status)
         except ValueError as exc:
-            raise TrustError(f"Неизвестный статус пира: {raw_status}.") from exc
+            raise TrustError(tr("error.peer.status_unknown", status=raw_status)) from exc
 
         trusted = data.get("trusted", False)
         if not isinstance(trusted, bool):
-            raise TrustError("Поле trusted пира должно быть логическим значением.")
+            raise TrustError(tr("error.peer.trusted_not_bool"))
 
         peer = cls(
             login=_require_str(data, "login"),
@@ -141,28 +142,30 @@ class PeerStore:
         try:
             data = read_json(self._path)
         except OSError as exc:
-            raise TrustError(f"Не удалось прочитать {self._path}: {exc}") from exc
+            raise TrustError(tr("error.peer.read_failed", path=self._path, error=exc)) from exc
         except json.JSONDecodeError as exc:
-            raise TrustError("Файл peer_store.json повреждён: это не корректный JSON.") from exc
+            raise TrustError(tr("error.peer.json_invalid")) from exc
 
         if not isinstance(data, Mapping):
-            raise TrustError("Файл peer_store.json повреждён: ожидался JSON-объект.")
+            raise TrustError(tr("error.peer.store_not_object"))
         if data.get("version") != STORE_VERSION:
-            raise TrustError(f"Неподдерживаемая версия peer_store.json: {data.get('version')!r}.")
+            raise TrustError(tr("error.peer.version_unsupported", version=data.get("version")))
         raw_peers = data.get("peers")
         if not isinstance(raw_peers, Mapping):
-            raise TrustError("Файл peer_store.json повреждён: нет объекта peers.")
+            raise TrustError(tr("error.peer.peers_missing"))
 
         peers: dict[str, Peer] = {}
         device_owners: dict[str, str] = {}
         for login, raw_peer in raw_peers.items():
             peer = Peer.from_dict(raw_peer)
             if peer.login != login:
-                raise TrustError(f"Запись пира {login} содержит чужой логин {peer.login}.")
+                raise TrustError(tr("error.peer.foreign_login", login=login, peer_login=peer.login))
             if peer.syncthing_device_id:
                 device = _device_key(peer.syncthing_device_id)
                 if device in device_owners:
-                    raise TrustError(f"Device ID {peer.syncthing_device_id} указан у двух пиров.")
+                    raise TrustError(
+                        tr("error.peer.device_duplicate", device_id=peer.syncthing_device_id)
+                    )
                 device_owners[device] = login
             peers[login] = peer
 
@@ -179,7 +182,7 @@ class PeerStore:
         try:
             write_json_atomic(self._path, payload)
         except OSError as exc:
-            raise TrustError(f"Не удалось сохранить {self._path}: {exc}") from exc
+            raise TrustError(tr("error.peer.save_failed", path=self._path, error=exc)) from exc
 
     def peers(self) -> list[Peer]:
         """Все известные пиры в порядке добавления."""
@@ -223,14 +226,16 @@ class PeerStore:
         self._ensure_loaded()
         if not _login_matches_key(login, public_key):
             log_audit("peer_key_mismatch", login=login, hostname=hostname)
-            raise TrustError(
-                f"Логин {login} не соответствует предъявленному ключу. Соединение отклонено."
-            )
+            raise TrustError(tr("error.peer.key_mismatch_rejected", login=login))
         if syncthing_device_id:
             owner = self.get_by_device_id(syncthing_device_id)
             if owner is not None and owner.login != login:
                 raise TrustError(
-                    f"Device ID {syncthing_device_id} уже привязан к узлу {owner.login}."
+                    tr(
+                        "error.peer.device_already_bound",
+                        device_id=syncthing_device_id,
+                        login=owner.login,
+                    )
                 )
 
         now = _utc_now()
@@ -246,7 +251,7 @@ class PeerStore:
             )
         else:
             if existing.public_key != public_key:
-                raise TrustError(f"Пир {login} уже известен с другим ключом. Запись повреждена.")
+                raise TrustError(tr("error.peer.known_with_other_key", login=login))
             peer = replace(
                 existing,
                 hostname=hostname,
@@ -257,7 +262,7 @@ class PeerStore:
         peer.validate()
         self._peers[login] = peer
         self.save()
-        logger.info("Пир %s (%s) зарегистрирован со статусом %s", login, hostname, peer.status)
+        logger.info(tr("log.peer.registered", login=login, hostname=hostname, status=peer.status))
         return peer
 
     def trust(self, login: str) -> Peer:
@@ -280,7 +285,7 @@ class PeerStore:
             return
         self.save()
         log_audit("peer_removed", login=login, hostname=peer.hostname)
-        logger.info("Пир %s удалён", login)
+        logger.info(tr("log.peer.removed", login=login))
 
     def touch(
         self,
@@ -307,7 +312,9 @@ class PeerStore:
         peer = self._require(login)
         owner = self.get_by_device_id(device_id)
         if owner is not None and owner.login != login:
-            raise TrustError(f"Device ID {device_id} уже привязан к узлу {owner.login}.")
+            raise TrustError(
+                tr("error.peer.device_already_bound", device_id=device_id, login=owner.login)
+            )
         updated = replace(peer, syncthing_device_id=device_id)
         self._peers[login] = updated
         self.save()
@@ -331,13 +338,13 @@ class PeerStore:
             hostname=peer.hostname,
             status=status.value,
         )
-        logger.info("Статус пира %s изменён на %s", login, status)
+        logger.info(tr("log.peer.status_changed", login=login, status=status))
         return updated
 
     def _require(self, login: str) -> Peer:
         peer = self._peers.get(login)
         if peer is None:
-            raise TrustError(f"Пир {login} не найден в хранилище.")
+            raise TrustError(tr("error.peer.not_found", login=login))
         return peer
 
     def _ensure_loaded(self) -> None:
@@ -363,7 +370,7 @@ def _utc_now() -> str:
 def _require_str(data: Mapping[str, object], key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value:
-        raise TrustError(f"В записи пира отсутствует поле «{key}».")
+        raise TrustError(tr("error.peer.field_missing", key=key))
     return value
 
 
@@ -372,5 +379,5 @@ def _optional_str(data: Mapping[str, object], key: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise TrustError(f"Поле «{key}» пира должно быть строкой или null.")
+        raise TrustError(tr("error.peer.field_str_or_null", key=key))
     return value

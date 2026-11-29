@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from core import i18n
+
+
+@pytest.fixture(autouse=True)
+def reset_locale() -> Iterator[None]:
+    """Каждый тест начинает с языка по умолчанию."""
+    i18n.reset()
+    yield
+    i18n.reset()
 
 
 @pytest.fixture

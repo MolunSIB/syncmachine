@@ -37,5 +37,9 @@ class ManifestError(SyncMachineError):
     """Манифест папки не удалось построить или сравнить."""
 
 
+class LocalizationError(SyncMachineError):
+    """Каталог локализации отсутствует, повреждён или не содержит ключ."""
+
+
 class TrustError(SyncMachineError):
     """Операция с пиром противоречит правилам доверия."""

@@ -19,6 +19,7 @@ import requests
 
 from core.config import SyncthingConfig
 from core.errors import SyncEngineError
+from core.i18n import tr
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +61,9 @@ class SyncthingFolder:
         """Проверяет идентификатор, путь и список устройств."""
         _validate_folder_id(self.id)
         if not self.path:
-            raise SyncEngineError(f"У папки {self.id} пустой путь.")
+            raise SyncEngineError(tr("error.sync.folder_empty_path", folder_id=self.id))
         if not self.devices:
-            raise SyncEngineError(f"У папки {self.id} нет ни одного устройства.")
+            raise SyncEngineError(tr("error.sync.folder_no_devices", folder_id=self.id))
         for device_id in self.devices:
             normalize_device_id(device_id)
 
@@ -80,30 +81,36 @@ class SyncthingFolder:
     @classmethod
     def from_dict(cls, data: object) -> SyncthingFolder:
         if not isinstance(data, Mapping):
-            raise SyncEngineError("Syncthing вернул некорректное описание папки.")
+            raise SyncEngineError(tr("error.sync.folder_description_invalid"))
 
-        folder_id = _require_str(data, "id", "папки")
-        path = _require_str(data, "path", "папки")
+        folder_id = _require_str(data, "id", "folder")
+        path = _require_str(data, "path", "folder")
         label = data.get("label", "")
         if not isinstance(label, str):
-            raise SyncEngineError(f"У папки {folder_id} некорректное имя.")
+            raise SyncEngineError(tr("error.sync.folder_name_invalid", folder_id=folder_id))
 
         raw_type = data.get("type", FolderType.SEND_RECEIVE.value)
         try:
             folder_type = FolderType(raw_type)
         except (TypeError, ValueError) as exc:
-            raise SyncEngineError(f"У папки {folder_id} неизвестный тип: {raw_type!r}.") from exc
+            raise SyncEngineError(
+                tr("error.sync.folder_type_unknown", folder_id=folder_id, type=raw_type)
+            ) from exc
 
         raw_devices = data.get("devices", [])
         if not isinstance(raw_devices, list):
-            raise SyncEngineError(f"У папки {folder_id} некорректный список устройств.")
+            raise SyncEngineError(tr("error.sync.folder_devices_invalid", folder_id=folder_id))
         devices: list[str] = []
         for item in raw_devices:
             if not isinstance(item, Mapping):
-                raise SyncEngineError(f"У папки {folder_id} повреждена запись устройства.")
+                raise SyncEngineError(
+                    tr("error.sync.folder_device_record_corrupt", folder_id=folder_id)
+                )
             device_id = item.get("deviceID")
             if not isinstance(device_id, str):
-                raise SyncEngineError(f"У папки {folder_id} устройство без deviceID.")
+                raise SyncEngineError(
+                    tr("error.sync.folder_device_id_missing", folder_id=folder_id)
+                )
             devices.append(device_id)
 
         folder = cls(
@@ -128,11 +135,11 @@ class SyncthingDevice:
     @classmethod
     def from_dict(cls, data: object) -> SyncthingDevice:
         if not isinstance(data, Mapping):
-            raise SyncEngineError("Syncthing вернул некорректное описание устройства.")
-        device_id = _require_str(data, "deviceID", "устройства")
+            raise SyncEngineError(tr("error.sync.device_description_invalid"))
+        device_id = _require_str(data, "deviceID", "device")
         name = data.get("name", "")
         if not isinstance(name, str):
-            raise SyncEngineError(f"У устройства {device_id} некорректное имя.")
+            raise SyncEngineError(tr("error.sync.device_name_invalid", device_id=device_id))
         return cls(device_id=normalize_device_id(device_id), name=name)
 
 
@@ -182,17 +189,17 @@ class SyncthingClient:
         """Возвращает device ID локального Syncthing."""
         data = self._request("GET", "/rest/system/status")
         if not isinstance(data, Mapping):
-            raise SyncEngineError("Syncthing вернул некорректный ответ system/status.")
+            raise SyncEngineError(tr("error.sync.system_status_invalid"))
         device_id = data.get("myID")
         if not isinstance(device_id, str) or not device_id:
-            raise SyncEngineError("Syncthing не сообщил свой device ID.")
+            raise SyncEngineError(tr("error.sync.my_device_id_missing"))
         return normalize_device_id(device_id)
 
     def list_folders(self) -> list[SyncthingFolder]:
         """Список папок Syncthing."""
         data = self._request("GET", "/rest/config/folders")
         if not isinstance(data, list):
-            raise SyncEngineError("Syncthing вернул некорректный список папок.")
+            raise SyncEngineError(tr("error.sync.folder_list_invalid"))
         return [SyncthingFolder.from_dict(item) for item in data]
 
     def get_folder(self, folder_id: str) -> SyncthingFolder | None:
@@ -214,12 +221,12 @@ class SyncthingClient:
         existing = self.get_folder(folder.id)
         if existing is None:
             self._request("PUT", path, json_body=folder.to_payload())
-            logger.info("Папка %s создана в Syncthing", folder.id)
+            logger.info(tr("log.sync.folder_created", folder_id=folder.id))
         else:
             payload = folder.to_payload()
             payload.pop("id", None)
             self._request("PATCH", path, json_body=payload)
-            logger.info("Папка %s обновлена в Syncthing", folder.id)
+            logger.info(tr("log.sync.folder_updated", folder_id=folder.id))
         return folder
 
     def ensure_folder(
@@ -258,7 +265,7 @@ class SyncthingClient:
         """Список устройств Syncthing."""
         data = self._request("GET", "/rest/config/devices")
         if not isinstance(data, list):
-            raise SyncEngineError("Syncthing вернул некорректный список устройств.")
+            raise SyncEngineError(tr("error.sync.device_list_invalid"))
         return [SyncthingDevice.from_dict(item) for item in data]
 
     def get_device(self, device_id: str) -> SyncthingDevice | None:
@@ -299,7 +306,7 @@ class SyncthingClient:
         _validate_folder_id(folder_id)
         data = self._request("GET", "/rest/db/status", params={"folder": folder_id})
         if not isinstance(data, Mapping):
-            raise SyncEngineError(f"Syncthing вернул некорректный статус папки {folder_id}.")
+            raise SyncEngineError(tr("error.sync.folder_status_invalid", folder_id=folder_id))
 
         error_message = data.get("error")
         if not isinstance(error_message, str):
@@ -317,7 +324,7 @@ class SyncthingClient:
         """Подключён ли каждый известный Syncthing пир."""
         data = self._request("GET", "/rest/system/connections")
         if not isinstance(data, Mapping):
-            raise SyncEngineError("Syncthing вернул некорректный ответ system/connections.")
+            raise SyncEngineError(tr("error.sync.connections_invalid"))
         raw = data.get("connections", {})
         if not isinstance(raw, Mapping):
             return {}
@@ -358,22 +365,24 @@ class SyncthingClient:
             )
         except requests.Timeout as exc:
             raise SyncEngineError(
-                f"Syncthing не ответил за {self._config.timeout:g} с: {url}"
+                tr("error.sync.timeout", timeout=f"{self._config.timeout:g}", url=url)
             ) from exc
         except requests.ConnectionError as exc:
-            raise SyncEngineError(
-                f"Syncthing недоступен по адресу {self._base_url}. Запущен ли он?"
-            ) from exc
+            raise SyncEngineError(tr("error.sync.unavailable", url=self._base_url)) from exc
         except requests.RequestException as exc:
-            raise SyncEngineError(f"Ошибка обращения к Syncthing: {exc}") from exc
+            raise SyncEngineError(tr("error.sync.request_failed", error=exc)) from exc
 
         if response.status_code == 404 and allow_not_found:
             return None
         if response.status_code in (401, 403):
-            raise SyncEngineError("Syncthing отклонил запрос: проверьте API-ключ в настройках.")
+            raise SyncEngineError(tr("error.sync.api_key_rejected"))
         if response.status_code >= 400:
             raise SyncEngineError(
-                f"Syncthing вернул HTTP {response.status_code}: {_short(response.text)}"
+                tr(
+                    "error.sync.http_error",
+                    code=response.status_code,
+                    text=_short(response.text),
+                )
             )
         if response.status_code == 204:
             return None
@@ -381,28 +390,32 @@ class SyncthingClient:
         try:
             return response.json()
         except ValueError as exc:
-            raise SyncEngineError(
-                "Syncthing вернул ответ, который не удалось разобрать как JSON."
-            ) from exc
+            raise SyncEngineError(tr("error.sync.json_invalid")) from exc
 
 
 def normalize_device_id(value: str) -> str:
     """Приводит device ID к формату Syncthing: 8 групп по 7 символов."""
     compact = value.strip().replace("-", "").replace(" ", "").upper()
     if not _DEVICE_ID_PATTERN.fullmatch(compact):
-        raise SyncEngineError(f"Некорректный Syncthing device ID: {value!r}.")
+        raise SyncEngineError(tr("error.sync.device_id_invalid", value=value))
     return "-".join(compact[index : index + 7] for index in range(0, 56, 7))
 
 
 def _validate_folder_id(folder_id: str) -> None:
     if not folder_id or "/" in folder_id or "\\" in folder_id:
-        raise SyncEngineError(f"Некорректный идентификатор папки: {folder_id!r}.")
+        raise SyncEngineError(tr("error.sync.folder_id_invalid", folder_id=folder_id))
 
 
 def _require_str(data: Mapping[str, object], key: str, context: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value:
-        raise SyncEngineError(f"В описании {context} отсутствует поле «{key}».")
+        raise SyncEngineError(
+            tr(
+                "error.sync.field_missing",
+                context=tr(f"context.{context}_description"),
+                key=key,
+            )
+        )
     return value
 
 

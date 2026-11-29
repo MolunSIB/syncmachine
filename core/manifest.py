@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from core.errors import ManifestError
+from core.i18n import tr
 from core.jsonio import read_json, write_json_atomic
 
 logger = logging.getLogger(__name__)
@@ -80,39 +81,41 @@ class Manifest:
     def from_dict(cls, data: object) -> Manifest:
         """Читает манифест и проверяет его структуру."""
         if not isinstance(data, Mapping):
-            raise ManifestError("Манифест повреждён: ожидался JSON-объект.")
+            raise ManifestError(tr("error.manifest.not_object"))
         if data.get("version") != MANIFEST_VERSION:
-            raise ManifestError(f"Неподдерживаемая версия манифеста: {data.get('version')!r}.")
+            raise ManifestError(
+                tr("error.manifest.version_unsupported", version=data.get("version"))
+            )
         algorithm = data.get("algorithm", HASH_ALGORITHM)
         if algorithm != HASH_ALGORITHM:
-            raise ManifestError(f"Неподдерживаемый алгоритм манифеста: {algorithm!r}.")
+            raise ManifestError(tr("error.manifest.algorithm_unsupported", algorithm=algorithm))
 
         created_at = _require_str(data, "created_at")
         raw_entries = data.get("entries")
         if not isinstance(raw_entries, Mapping):
-            raise ManifestError("Поле entries манифеста должно быть объектом.")
+            raise ManifestError(tr("error.manifest.entries_not_object"))
 
         entries: dict[str, ManifestEntry] = {}
         for path, raw_entry in raw_entries.items():
             if not isinstance(path, str):
-                raise ManifestError("Ключом записи манифеста должен быть путь.")
+                raise ManifestError(tr("error.manifest.key_not_path"))
             _validate_relative_path(path)
             if not isinstance(raw_entry, Mapping):
-                raise ManifestError(f"Запись манифеста {path} повреждена.")
+                raise ManifestError(tr("error.manifest.entry_corrupt", path=path))
 
             size = raw_entry.get("size")
             digest = raw_entry.get("sha256")
             if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-                raise ManifestError(f"Размер файла {path} в манифесте некорректен.")
+                raise ManifestError(tr("error.manifest.size_invalid", path=path))
             if not isinstance(digest, str) or not _SHA256_PATTERN.fullmatch(digest):
-                raise ManifestError(f"Хеш файла {path} в манифесте некорректен.")
+                raise ManifestError(tr("error.manifest.hash_invalid", path=path))
             entries[path] = ManifestEntry(path=path, size=size, sha256=digest)
 
         raw_skipped = data.get("skipped", [])
         if not isinstance(raw_skipped, list) or not all(
             isinstance(item, str) for item in raw_skipped
         ):
-            raise ManifestError("Поле skipped манифеста должно быть списком строк.")
+            raise ManifestError(tr("error.manifest.skipped_not_list"))
 
         return cls(
             created_at=created_at,
@@ -166,13 +169,13 @@ class HashCache:
         try:
             data = read_json(self._path)
         except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Кэш манифеста %s не прочитан: %s", self._path, exc)
+            logger.warning(tr("log.manifest.cache_read_failed", path=self._path, error=exc))
             self._entries = {}
             self._loaded = True
             return
 
         if not isinstance(data, Mapping) or data.get("version") != self.CACHE_VERSION:
-            logger.warning("Кэш манифеста %s имеет неизвестный формат", self._path)
+            logger.warning(tr("log.manifest.cache_format_unknown", path=self._path))
             self._entries = {}
             self._loaded = True
             return
@@ -232,7 +235,7 @@ class HashCache:
         try:
             write_json_atomic(self._path, payload)
         except OSError as exc:
-            logger.warning("Не удалось сохранить кэш %s: %s", self._path, exc)
+            logger.warning(tr("log.manifest.cache_save_failed", path=self._path, error=exc))
 
     def _ensure_loaded(self) -> None:
         if not self._loaded:
@@ -249,7 +252,7 @@ def build_manifest(
     """Строит манифест папки, пропуская исключённые и символические ссылки."""
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
-        raise ManifestError(f"Папка не найдена или не является каталогом: {root}")
+        raise ManifestError(tr("error.manifest.folder_missing", path=root))
 
     patterns = tuple(excludes)
     files, skipped = _collect_files(root, patterns)
@@ -326,7 +329,9 @@ def _collect_files(
             try:
                 stat_result = absolute.stat()
             except OSError as exc:
-                raise ManifestError(f"Не удалось прочитать файл {absolute}: {exc}") from exc
+                raise ManifestError(
+                    tr("error.manifest.file_read", path=absolute, error=exc)
+                ) from exc
             files.append((absolute, relative, stat_result))
 
     return files, skipped
@@ -357,9 +362,9 @@ def _digest_for(
     try:
         after = absolute.stat()
     except OSError as exc:
-        raise ManifestError(f"Файл исчез во время хеширования: {relative}") from exc
+        raise ManifestError(tr("error.manifest.file_disappeared", path=relative)) from exc
     if after.st_size != stat_result.st_size or after.st_mtime_ns != stat_result.st_mtime_ns:
-        raise ManifestError(f"Файл изменился во время хеширования: {relative}")
+        raise ManifestError(tr("error.manifest.file_changed", path=relative))
 
     if cache is not None:
         cache.put(relative, stat_result.st_size, stat_result.st_mtime_ns, digest)
@@ -373,22 +378,22 @@ def _hash_file(path: Path) -> str:
             for chunk in iter(lambda: stream.read(CHUNK_SIZE), b""):
                 hasher.update(chunk)
     except OSError as exc:
-        raise ManifestError(f"Не удалось прочитать файл {path}: {exc}") from exc
+        raise ManifestError(tr("error.manifest.file_read", path=path, error=exc)) from exc
     return hasher.hexdigest()
 
 
 def _validate_relative_path(path: str) -> None:
     if not path or path.startswith("/") or "\\" in path:
-        raise ManifestError(f"Некорректный путь в манифесте: {path!r}")
+        raise ManifestError(tr("error.manifest.path_invalid", path=path))
     parts = path.split("/")
     if any(part in ("", ".", "..") for part in parts):
-        raise ManifestError(f"Некорректный путь в манифесте: {path!r}")
+        raise ManifestError(tr("error.manifest.path_invalid", path=path))
 
 
 def _require_str(data: Mapping[str, object], key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value:
-        raise ManifestError(f"В манифесте отсутствует поле «{key}».")
+        raise ManifestError(tr("error.manifest.field_missing", key=key))
     return value
 
 

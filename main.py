@@ -9,11 +9,12 @@ from __future__ import annotations
 import sys
 
 from core import __version__
+from core.i18n import tr
 
 
 def main() -> int:
     """Печатает версию каркаса и завершается успешно."""
-    print(f"SyncMachine {__version__} — каркас готов (шаг 1)")
+    print(f"SyncMachine {__version__} — {tr('app.stub_ready')}")
     return 0
 
 
