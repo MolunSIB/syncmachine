@@ -177,6 +177,10 @@
     "check.report.failed": "Failed checks: {count}.",
     "check.no_message": "Check “{title}” failed.",
     "check.exception": "Check “{title}” failed with an error: {error}",
+    "check.invalid_result": "Check “{title}” returned an invalid result.",
+    "error.check.unknown": "Unknown check: {checks}.",
+    "log.check.failed": "Checks for folder {folder_id} failed: {checks}",
+    "log.check.exception": "Check “{title}” failed with an error",
 
     "locale.name.ru": "Russian",
     "locale.name.en": "English",

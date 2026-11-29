@@ -177,6 +177,10 @@
     "check.report.failed": "Не пройдено проверок: {count}.",
     "check.no_message": "Проверка «{title}» не пройдена.",
     "check.exception": "Проверка «{title}» завершилась ошибкой: {error}",
+    "check.invalid_result": "Проверка «{title}» вернула некорректный результат.",
+    "error.check.unknown": "Неизвестная проверка: {checks}.",
+    "log.check.failed": "Проверки папки {folder_id} не пройдены: {checks}",
+    "log.check.exception": "Проверка «{title}» завершилась ошибкой",
 
     "locale.name.ru": "Русский",
     "locale.name.en": "English",
