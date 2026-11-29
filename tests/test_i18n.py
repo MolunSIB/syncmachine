@@ -10,10 +10,18 @@ import pytest
 
 from core import i18n
 from core.errors import LocalizationError
-from core.i18n import SUPPORTED_LOCALES, tr
+from core.i18n import tr
 
 CALL_PATTERN = re.compile(r'tr\(\s*f?"([^"]+)"')
 PLACEHOLDER_PATTERN = re.compile(r"\{(\w+)\}")
+
+
+def write_catalog(path: Path, locale: str, messages: dict[str, str]) -> None:
+    """Создаёт файл каталога для теста автопоиска."""
+    path.write_text(
+        json.dumps({"locale": locale, "messages": messages}, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def _catalog(locale: str) -> dict[str, str]:
@@ -64,7 +72,7 @@ def test_unknown_environment_locale_falls_back(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_unknown_locale_rejected() -> None:
-    """Явный выбор неподдерживаемого языка — ошибка."""
+    """Явный выбор отсутствующего языка — ошибка."""
     with pytest.raises(LocalizationError):
         i18n.set_locale("de")
 
@@ -72,7 +80,7 @@ def test_unknown_locale_rejected() -> None:
 def test_missing_key_returns_key_and_logs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Отсутствующий ключ виден в интерфейсе и попадает в лог."""
+    """Отсутствующий везде ключ виден в интерфейсе и попадает в лог."""
     assert tr("missing.key") == "missing.key"
     assert any("missing.key" in record.message for record in caplog.records)
 
@@ -106,9 +114,84 @@ def test_catalogs_have_same_placeholders() -> None:
         ), key
 
 
-def test_all_locales_present() -> None:
-    """Для каждого поддерживаемого языка есть файл каталога."""
-    assert i18n.available_locales() == SUPPORTED_LOCALES
+def test_all_locales_detected() -> None:
+    """Оба поставляемых каталога находятся автоматически."""
+    assert i18n.available_locales() == ("en", "ru")
+
+
+def test_locale_files_are_auto_detected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Новый файл в locales/ становится доступным без правки кода."""
+    write_catalog(
+        tmp_path / "en.json",
+        "en",
+        {"locale.name.en": "English", "test.greeting": "Hello"},
+    )
+    write_catalog(
+        tmp_path / "de.json",
+        "de",
+        {"locale.name.de": "Deutsch", "test.greeting": "Hallo"},
+    )
+    (tmp_path / "notes.txt").write_text("не каталог", encoding="utf-8")
+    (tmp_path / "bad-name!.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(i18n, "LOCALES_DIR", tmp_path)
+    i18n.reset()
+
+    assert i18n.available_locales() == ("de", "en")
+    assert i18n.set_locale("de") == "de"
+    assert tr("test.greeting") == "Hallo"
+
+
+def test_missing_key_falls_back_to_english(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Недостающий в выбранном языке ключ берётся из английского каталога."""
+    write_catalog(
+        tmp_path / "en.json",
+        "en",
+        {"locale.name.en": "English", "test.greeting": "Hello"},
+    )
+    write_catalog(tmp_path / "de.json", "de", {"locale.name.de": "Deutsch"})
+
+    monkeypatch.setattr(i18n, "LOCALES_DIR", tmp_path)
+    i18n.reset()
+    i18n.set_locale("de")
+
+    assert tr("test.greeting") == "Hello"
+
+
+def test_missing_key_in_both_catalogs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Если ключа нет и в английском каталоге, возвращается сам ключ."""
+    write_catalog(tmp_path / "en.json", "en", {"locale.name.en": "English"})
+    write_catalog(tmp_path / "de.json", "de", {"locale.name.de": "Deutsch"})
+
+    monkeypatch.setattr(i18n, "LOCALES_DIR", tmp_path)
+    i18n.reset()
+    i18n.set_locale("de")
+
+    assert tr("test.missing") == "test.missing"
+    assert any("test.missing" in record.message for record in caplog.records)
+
+
+def test_locale_name() -> None:
+    """Названия языков берутся из каталога."""
+    assert i18n.locale_name("ru") == "Русский"
+    assert i18n.locale_name("en") == "English"
+    assert i18n.locale_name("de") == "de"
+
+
+def test_declared_locale_must_match_file_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Каталог не должен выдавать себя за другой язык."""
+    write_catalog(tmp_path / "en.json", "en", {"locale.name.en": "English"})
+    write_catalog(tmp_path / "de.json", "ru", {"locale.name.de": "Deutsch"})
+
+    monkeypatch.setattr(i18n, "LOCALES_DIR", tmp_path)
+    i18n.reset()
+
+    with pytest.raises(LocalizationError):
+        i18n.set_locale("de")
 
 
 def test_used_keys_exist(project_root: Path) -> None:
