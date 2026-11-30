@@ -1,4 +1,347 @@
-"""Список пиров, управление доверием, уведомления о смене ключа.
+"""Список пиров, управление доверием и коды приглашения.
 
-Реализация — шаг 11.
+Все сетевые операции (получение device ID Syncthing) идут в фоне. Записи
+хранилища пиров невелики, но тоже выполняются через пул задач, чтобы
+интерфейс оставался отзывчивым.
 """
+
+from __future__ import annotations
+
+import socket
+from collections.abc import Callable
+from typing import Protocol
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.config import SyncthingConfig
+from core.errors import SyncMachineError
+from core.i18n import tr
+from core.identity import Identity
+from core.invite import Invite, decode_invite, encode_invite
+from core.peer_store import Peer, PeerStatus, PeerStore
+from core.sync_engine import SyncthingClient
+from ui.async_task import TaskRunner
+
+_STATUS_KEYS = {
+    PeerStatus.PENDING: "ui.peer_status.pending",
+    PeerStatus.TRUSTED: "ui.peer_status.trusted",
+    PeerStatus.REJECTED: "ui.peer_status.rejected",
+}
+
+_STATUS_OPERATIONS = {
+    "trust": "ui.peers.trusted",
+    "reject": "ui.peers.rejected",
+    "revoke": "ui.peers.revoked",
+}
+
+
+class DeviceIdClient(Protocol):
+    """Минимальный клиент Syncthing для получения device ID."""
+
+    def my_device_id(self) -> str:
+        """Возвращает device ID локального Syncthing."""
+
+
+ClientFactory = Callable[[SyncthingConfig], DeviceIdClient]
+
+
+class PeersDialog(QDialog):
+    """Список известных пиров и решения по доверию."""
+
+    def __init__(
+        self,
+        store: PeerStore,
+        identity: Identity,
+        syncthing: SyncthingConfig | None = None,
+        parent: QWidget | None = None,
+        *,
+        client_factory: ClientFactory = SyncthingClient,
+    ) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._identity = identity
+        self._syncthing = syncthing or SyncthingConfig()
+        self._client_factory = client_factory
+        self._runner = TaskRunner(self)
+        self.setWindowTitle(tr("ui.peers.title"))
+        self.setMinimumSize(680, 360)
+
+        self.table = QTableWidget(0, 4, self)
+        self.table.setHorizontalHeaderLabels(
+            [
+                tr("ui.peers.login"),
+                tr("ui.peers.hostname"),
+                tr("ui.peers.status"),
+                tr("ui.peers.device_id"),
+            ]
+        )
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+
+        self.trust_button = QPushButton(tr("ui.peers.trust"), self)
+        self.reject_button = QPushButton(tr("ui.peers.reject"), self)
+        self.revoke_button = QPushButton(tr("ui.peers.revoke"), self)
+        self.invite_button = QPushButton(tr("ui.peers.invite"), self)
+        self.add_button = QPushButton(tr("ui.peers.add_by_code"), self)
+        self.close_button = QPushButton(tr("ui.common.close"), self)
+        self.trust_button.clicked.connect(lambda: self._change_status("trust"))
+        self.reject_button.clicked.connect(lambda: self._change_status("reject"))
+        self.revoke_button.clicked.connect(lambda: self._change_status("revoke"))
+        self.invite_button.clicked.connect(self._invite)
+        self.add_button.clicked.connect(self._add_by_code)
+        self.close_button.clicked.connect(self.accept)
+
+        self.status_label = QLabel("", self)
+        self.status_label.setWordWrap(True)
+
+        buttons = QHBoxLayout()
+        for button in (
+            self.trust_button,
+            self.reject_button,
+            self.revoke_button,
+        ):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.invite_button)
+        buttons.addWidget(self.add_button)
+        buttons.addWidget(self.close_button)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.table)
+        layout.addWidget(self.status_label)
+        layout.addLayout(buttons)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Перечитывает пиров и заполняет таблицу."""
+        peers = self._store.peers()
+        self.table.setRowCount(len(peers))
+        for row, peer in enumerate(peers):
+            login_item = QTableWidgetItem(peer.login)
+            login_item.setData(Qt.ItemDataRole.UserRole, peer.login)
+            self.table.setItem(row, 0, login_item)
+            self.table.setItem(row, 1, QTableWidgetItem(peer.hostname))
+            self.table.setItem(
+                row,
+                2,
+                QTableWidgetItem(tr(_STATUS_KEYS.get(peer.status, "ui.status.unknown"))),
+            )
+            self.table.setItem(row, 3, QTableWidgetItem(peer.syncthing_device_id or ""))
+        self.table.resizeColumnsToContents()
+        if not peers:
+            self._show_status(tr("ui.peers.empty"))
+
+    def selected_login(self) -> str | None:
+        """Логин выбранного пира или ``None``."""
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        item = self.table.item(row, 0)
+        if item is None:
+            return None
+        value = item.data(Qt.ItemDataRole.UserRole)
+        return value if isinstance(value, str) else item.text()
+
+    def invite_code(self, device_id: str) -> str:
+        """Собирает код приглашения для этого узла."""
+        invite = Invite(
+            device_id=device_id,
+            login=self._identity.login,
+            public_key=self._identity.public_key,
+            hostname=socket.gethostname().strip() or tr("ui.peers.unknown_host"),
+        )
+        return encode_invite(invite)
+
+    def add_peer_by_code(self, code: str) -> Peer:
+        """Разбирает код и регистрирует пира."""
+        invite = decode_invite(code)
+        peer = self._store.register(
+            invite.login,
+            invite.public_key,
+            invite.hostname,
+            invite.device_id,
+        )
+        self.refresh()
+        return peer
+
+    def _change_status(self, operation: str) -> None:
+        login = self.selected_login()
+        if login is None:
+            self._show_status(tr("ui.peers.select"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._apply_status(operation, login),
+            on_success=lambda peer: self._status_changed(peer, operation),
+            on_error=self._failed,
+        )
+
+    def _apply_status(self, operation: str, login: str) -> Peer:
+        if operation == "trust":
+            return self._store.trust(login)
+        if operation == "reject":
+            return self._store.reject(login)
+        return self._store.revoke(login)
+
+    def _status_changed(self, peer: object, operation: str) -> None:
+        self._set_busy(False)
+        self.refresh()
+        login = peer.login if isinstance(peer, Peer) else ""
+        key = _STATUS_OPERATIONS.get(operation, "ui.common.ok")
+        self._show_status(tr(key, login=login))
+
+    def _invite(self) -> None:
+        self._set_busy(True)
+        self._show_status(tr("ui.peers.loading"))
+        client = self._client_factory(self._syncthing)
+        self._runner.run(
+            client.my_device_id,
+            on_success=self._show_invite,
+            on_error=self._invite_failed,
+        )
+
+    def _show_invite(self, device_id: object) -> None:
+        self._set_busy(False)
+        try:
+            code = self.invite_code(str(device_id))
+        except SyncMachineError as exc:
+            self._show_status(str(exc), error=True)
+            return
+        InviteCodeDialog(code, self).exec()
+
+    def _invite_failed(self, message: str) -> None:
+        self._set_busy(False)
+        self._show_status(tr("ui.peers.no_device", error=message), error=True)
+
+    def _add_by_code(self) -> None:
+        dialog = AddPeerDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        code = dialog.code()
+        if not code:
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self.add_peer_by_code(code),
+            on_success=self._peer_added,
+            on_error=self._add_failed,
+        )
+
+    def _peer_added(self, peer: object) -> None:
+        self._set_busy(False)
+        login = peer.login if isinstance(peer, Peer) else ""
+        self._show_status(tr("ui.peers.added", login=login))
+
+    def _add_failed(self, message: str) -> None:
+        self._set_busy(False)
+        self._show_status(tr("ui.peers.add_failed", error=message), error=True)
+
+    def _failed(self, message: str) -> None:
+        self._set_busy(False)
+        self._show_status(message, error=True)
+
+    def _set_busy(self, busy: bool) -> None:
+        for widget in (
+            self.table,
+            self.trust_button,
+            self.reject_button,
+            self.revoke_button,
+            self.invite_button,
+            self.add_button,
+        ):
+            widget.setEnabled(not busy)
+
+    def _show_status(self, message: str, *, error: bool = False) -> None:
+        self.status_label.setText(message)
+        self.status_label.setStyleSheet("color: #b00020;" if error else "")
+
+
+class InviteCodeDialog(QDialog):
+    """Показывает готовый код приглашения и копирует его."""
+
+    def __init__(self, code: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("ui.peers.invite_title"))
+        self.setMinimumWidth(560)
+
+        hint = QLabel(tr("ui.peers.invite_hint"), self)
+        hint.setWordWrap(True)
+        self.code_edit = QPlainTextEdit(code, self)
+        self.code_edit.setReadOnly(True)
+        self.code_edit.setMinimumHeight(120)
+
+        self.status_label = QLabel("", self)
+        self.copy_button = QPushButton(tr("ui.peers.copy"), self)
+        close_button = QPushButton(tr("ui.common.close"), self)
+        self.copy_button.clicked.connect(lambda: self._copy(code))
+        close_button.clicked.connect(self.accept)
+
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.status_label)
+        buttons.addStretch(1)
+        buttons.addWidget(self.copy_button)
+        buttons.addWidget(close_button)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(hint)
+        layout.addWidget(self.code_edit)
+        layout.addLayout(buttons)
+
+    def _copy(self, code: str) -> None:
+        QGuiApplication.clipboard().setText(code)
+        self.status_label.setText(tr("ui.peers.copied"))
+
+
+class AddPeerDialog(QDialog):
+    """Ввод кода приглашения другого компьютера."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("ui.peers.add_title"))
+        self.setMinimumWidth(560)
+
+        hint = QLabel(tr("ui.peers.code_hint"), self)
+        hint.setWordWrap(True)
+        self.code_edit = QPlainTextEdit(self)
+        self.code_edit.setPlaceholderText(tr("ui.peers.code"))
+        self.code_edit.setMinimumHeight(120)
+
+        self.ok_button = QPushButton(tr("ui.common.ok"), self)
+        self.ok_button.setEnabled(False)
+        self.cancel_button = QPushButton(tr("ui.common.cancel"), self)
+        self.code_edit.textChanged.connect(self._update_ok)
+        self.ok_button.clicked.connect(self.accept)
+        self.cancel_button.clicked.connect(self.reject)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(self.ok_button)
+        buttons.addWidget(self.cancel_button)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(hint)
+        layout.addWidget(self.code_edit)
+        layout.addLayout(buttons)
+
+    def code(self) -> str:
+        """Введённый код без пробелов по краям."""
+        return self.code_edit.toPlainText().strip()
+
+    def _update_ok(self) -> None:
+        self.ok_button.setEnabled(bool(self.code()))

@@ -47,3 +47,7 @@ class TrustError(SyncMachineError):
 
 class SyncMetaError(SyncMachineError):
     """Метаданные папки в ``_syncmeta`` отсутствуют, повреждены или чужие."""
+
+
+class InviteError(SyncMachineError):
+    """Код приглашения пуст, повреждён или содержит чужие данные."""

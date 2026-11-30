@@ -28,6 +28,7 @@ DEFAULT_TIMEOUT = 10.0
 
 _FOLDER_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+_LOCALE_PATTERN = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$")
 
 
 def new_folder_id() -> str:
@@ -151,6 +152,7 @@ class AppConfig:
 
     syncthing: SyncthingConfig = field(default_factory=SyncthingConfig)
     syncmeta_dir: str | None = None
+    locale: str | None = None
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     folders: list[FolderConfig] = field(default_factory=list)
     version: int = CONFIG_VERSION
@@ -171,6 +173,9 @@ class AppConfig:
                 raise ConfigError(tr("error.config.syncmeta_dir_empty"))
             if not os.path.isabs(os.path.expanduser(self.syncmeta_dir)):
                 raise ConfigError(tr("error.config.syncmeta_dir_not_absolute"))
+        if self.locale is not None:
+            if not isinstance(self.locale, str) or not _LOCALE_PATTERN.fullmatch(self.locale):
+                raise ConfigError(tr("error.config.locale_invalid", locale=self.locale))
         _validate_plugin_settings(
             self.plugin_settings,
             tr("context.global_settings"),
@@ -213,6 +218,7 @@ class AppConfig:
             "version": self.version,
             "syncthing": self.syncthing.to_dict(),
             "syncmeta_dir": self.syncmeta_dir,
+            "locale": self.locale,
             "plugin_settings": self.plugin_settings,
             "folders": [folder.to_dict() for folder in self.folders],
         }
@@ -238,6 +244,10 @@ class AppConfig:
         if syncmeta_dir is not None and not isinstance(syncmeta_dir, str):
             raise ConfigError(tr("error.config.syncmeta_dir_not_string"))
 
+        locale = data.get("locale")
+        if locale is not None and not isinstance(locale, str):
+            raise ConfigError(tr("error.config.locale_not_string"))
+
         raw_folders = data.get("folders", [])
         if not isinstance(raw_folders, list):
             raise ConfigError(tr("error.config.folders_not_list"))
@@ -245,6 +255,7 @@ class AppConfig:
         config = cls(
             syncthing=SyncthingConfig.from_dict(data.get("syncthing", {})),
             syncmeta_dir=syncmeta_dir,
+            locale=locale,
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             folders=[FolderConfig.from_dict(item) for item in raw_folders],
             version=version,

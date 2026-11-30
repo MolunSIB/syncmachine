@@ -212,6 +212,34 @@ def test_unknown_fields_ignored(tmp_path: Path) -> None:
     assert load_config(path).folders == []
 
 
+def test_locale_is_optional_and_roundtrips(tmp_path: Path) -> None:
+    """Язык интерфейса хранится в конфиге и может быть не задан."""
+    assert AppConfig().locale is None
+
+    config = AppConfig(locale="en")
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+    assert loaded.locale == "en"
+
+
+def test_invalid_locale_rejected() -> None:
+    """Некорректный код языка не принимается."""
+    with pytest.raises(ConfigError, match="языка"):
+        AppConfig(locale="Deutsch!").validate()
+    with pytest.raises(ConfigError, match="языка"):
+        AppConfig(locale="").validate()
+
+
+def test_locale_must_be_string(tmp_path: Path) -> None:
+    """Поле locale должно быть строкой."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"version": 1, "folders": [], "locale": 5}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="строкой"):
+        load_config(path)
+
+
 def test_syncmeta_dir_roundtrip(tmp_path: Path) -> None:
     """Переопределение каталога _syncmeta сохраняется."""
     config = AppConfig(syncmeta_dir=str(tmp_path / "meta"))
