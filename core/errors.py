@@ -43,3 +43,7 @@ class LocalizationError(SyncMachineError):
 
 class TrustError(SyncMachineError):
     """Операция с пиром противоречит правилам доверия."""
+
+
+class SyncMetaError(SyncMachineError):
+    """Метаданные папки в ``_syncmeta`` отсутствуют, повреждены или чужие."""
