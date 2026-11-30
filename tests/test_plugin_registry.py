@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 
 from core.errors import PluginError
-from core.plugin_registry import PluginRegistry
+from core.plugin_registry import (
+    PLUGINS_ENV_VAR,
+    PluginRegistry,
+    bundled_plugins_dir,
+    default_plugins_dir,
+)
 
 
 def make_plugin(
@@ -184,3 +190,45 @@ def test_builtin_minecraft_plugin(project_root: Path) -> None:
     assert registry.failures == ()
     plugin = registry.require("minecraft")
     assert "session.lock" in plugin.default_excludes()
+
+
+def test_plugins_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Переменная окружения задаёт каталог плагинов без пересборки."""
+    custom = tmp_path / "custom_plugins"
+    custom.mkdir()
+    monkeypatch.setenv(PLUGINS_ENV_VAR, str(custom))
+
+    assert default_plugins_dir() == custom.resolve()
+
+
+def test_plugins_dir_bundled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Без сборки и переменной используется встроенный каталог."""
+    monkeypatch.delenv(PLUGINS_ENV_VAR, raising=False)
+    monkeypatch.delattr(sys, "frozen", raising=False)
+
+    assert default_plugins_dir() == bundled_plugins_dir()
+
+
+def test_plugins_dir_next_to_executable_when_frozen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """После сборки внешний ``plugins`` рядом с exe имеет приоритет."""
+    executable = tmp_path / "SyncMachine.exe"
+    external = tmp_path / "plugins"
+    external.mkdir()
+    monkeypatch.delenv(PLUGINS_ENV_VAR, raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(executable))
+
+    assert default_plugins_dir() == external.resolve()
+
+
+def test_plugins_dir_bundled_when_frozen_without_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Без внешнего каталога собранное приложение берёт встроенные плагины."""
+    monkeypatch.delenv(PLUGINS_ENV_VAR, raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "SyncMachine.exe"))
+
+    assert default_plugins_dir() == bundled_plugins_dir()

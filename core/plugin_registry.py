@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import logging
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 PLUGIN_ENTRY_FILE = "plugin.py"
 PLUGIN_OBJECT_NAME = "PLUGIN"
 PLUGIN_FACTORY_NAME = "create_plugin"
+PLUGINS_ENV_VAR = "SYNCMACHINE_PLUGINS"
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,25 @@ class PluginRegistry:
 
 
 def default_plugins_dir() -> Path:
+    """Каталог плагинов: переменная окружения, внешний или встроенный.
+
+    После сборки приложения плагины удобнее держать рядом с исполняемым
+    файлом: их можно обновить без пересборки. Если такого каталога нет,
+    используется встроенный, упакованный вместе с приложением.
+    """
+    override = os.environ.get(PLUGINS_ENV_VAR)
+    if override:
+        return Path(override).expanduser().resolve()
+
+    if getattr(sys, "frozen", False):
+        external = Path(sys.executable).resolve().parent / "plugins"
+        if external.is_dir():
+            return external
+
+    return bundled_plugins_dir()
+
+
+def bundled_plugins_dir() -> Path:
     """Встроенный каталог плагинов рядом с пакетом ``core``."""
     return Path(__file__).resolve().parent.parent / "plugins"
 
