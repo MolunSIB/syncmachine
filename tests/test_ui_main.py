@@ -1,0 +1,586 @@
+"""Тесты главного окна (шаг 13)."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog
+from pytestqt.qtbot import QtBot
+
+from core.checks import CheckError, CheckOutcome, CheckReport
+from core.config import AppConfig, FolderConfig, SyncthingConfig, load_config, save_config
+from core.identity import Identity, generate_identity
+from core.peer_store import Peer, PeerStore
+from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
+from core.sync_engine import FolderStatus, FolderType
+from ui.main_window import MainWindow
+
+FOLDER_ID = "1" * 32
+DEVICE_A = "A" * 56
+DEVICE_B = "B" * 56
+LOCAL_DEVICE = "C" * 56
+
+
+class FakeSyncthing:
+    """Поддельный Syncthing для окна."""
+
+    def __init__(self) -> None:
+        self.devices: dict[str, str] = {}
+        self.folders: dict[str, tuple[str, str, FolderType, tuple[str, ...]]] = {}
+        self.removed: list[str] = []
+        self.scanned: list[str] = []
+        self.statuses: dict[str, FolderStatus] = {}
+        self.error: str | None = None
+
+    def my_device_id(self) -> str:
+        return LOCAL_DEVICE
+
+    def ensure_device(self, device_id: str, name: str) -> object:
+        self.devices[device_id] = name
+        return object()
+
+    def ensure_folder(
+        self,
+        folder_id: str,
+        label: str,
+        path: str,
+        folder_type: FolderType,
+        device_ids: tuple[str, ...],
+    ) -> object:
+        self.folders[folder_id] = (label, path, folder_type, tuple(device_ids))
+        return object()
+
+    def remove_folder(self, folder_id: str) -> None:
+        self.removed.append(folder_id)
+        self.folders.pop(folder_id, None)
+
+    def folder_status(self, folder_id: str) -> FolderStatus:
+        if self.error is not None:
+            from core.errors import SyncEngineError
+
+            raise SyncEngineError(self.error)
+        return self.statuses.get(folder_id, FolderStatus(folder_id, "idle", 0, 0))
+
+    def scan_folder(self, folder_id: str) -> None:
+        self.scanned.append(folder_id)
+
+
+class DemoPlugin(FolderPlugin):
+    """Плагин с одной проверкой и одним действием."""
+
+    plugin_id = "demo"
+    title = "Демо"
+
+    def __init__(self, *, check_ok: bool = True) -> None:
+        self.check_ok = check_ok
+        self.checks_run = 0
+        self.actions_run: list[str] = []
+
+    def folder_schema(self) -> tuple[FieldSpec, ...]:
+        return (FieldSpec("mode", "Режим", default="обычный"),)
+
+    def register_checks(self) -> tuple[Check, ...]:
+        return (Check("state", "Состояние", self._check),)
+
+    def register_actions(self) -> tuple[Action, ...]:
+        return (Action("go", "Запустить", self._action),)
+
+    def _check(self, context: PluginContext) -> CheckResult:
+        self.checks_run += 1
+        return CheckResult(self.check_ok, "" if self.check_ok else "не готово")
+
+    def _action(self, context: PluginContext) -> str:
+        self.actions_run.append(context.folder_id)
+        return "сделано"
+
+
+class BlockedPlugin(DemoPlugin):
+    """Действие запрещено проваленной проверкой."""
+
+    def register_actions(self) -> tuple[Action, ...]:
+        return (Action("go", "Запустить", self._blocked),)
+
+    def _blocked(self, context: PluginContext) -> str:
+        outcome = CheckOutcome("state", "Состояние", False, "нет файла")
+        raise CheckError(CheckReport(context.folder_id, (outcome,)))
+
+
+@dataclass
+class Env:
+    """Окружение одного теста."""
+
+    window: MainWindow
+    config: AppConfig
+    store: PeerStore
+    plugin: DemoPlugin
+    client: FakeSyncthing
+    trusted: Peer
+    pending: Peer
+    identity: Identity
+
+
+def make_peer(
+    store: PeerStore,
+    hostname: str,
+    device_id: str | None,
+    *,
+    trusted: bool = True,
+) -> Peer:
+    identity = generate_identity()
+    peer = store.register(identity.login, identity.public_key, hostname, device_id)
+    return store.trust(peer.login) if trusted else peer
+
+
+def make_folder(
+    tmp_path: Path,
+    *,
+    peers: tuple[str, ...] = (),
+    plugins: tuple[str, ...] = ("demo",),
+    plugin_settings: dict[str, dict[str, Any]] | None = None,
+) -> FolderConfig:
+    return FolderConfig(
+        folder_id=FOLDER_ID,
+        label="Мир",
+        path=str(tmp_path / "world"),
+        peers=peers,
+        plugins=plugins,
+        plugin_settings=plugin_settings or {},
+    )
+
+
+def make_env(
+    qtbot: QtBot,
+    tmp_path: Path,
+    *,
+    plugin: DemoPlugin | None = None,
+    folder: FolderConfig | None = None,
+    client: FakeSyncthing | None = None,
+) -> Env:
+    store = PeerStore(tmp_path / "peer_store.json")
+    trusted = make_peer(store, "PC-A", DEVICE_A)
+    pending = make_peer(store, "PC-B", DEVICE_B, trusted=False)
+    config = AppConfig()
+    if folder is not None:
+        config.upsert_folder(folder)
+    demo = plugin or DemoPlugin()
+    fake = client or FakeSyncthing()
+    identity = generate_identity()
+    window = MainWindow(
+        config,
+        store,
+        [demo],
+        identity,
+        client_factory=lambda _config: fake,
+        config_path=tmp_path / "config.json",
+        refresh_interval_ms=0,
+    )
+    qtbot.addWidget(window)
+    return Env(window, config, store, demo, fake, trusted, pending, identity)
+
+
+class FakeFolderDialog:
+    """Диалог папки, который сразу возвращает заготовленную папку."""
+
+    result_folder: FolderConfig | None = None
+    last_folder: FolderConfig | None = None
+
+    def __init__(
+        self,
+        plugins: object,
+        peers: object,
+        folder: FolderConfig | None,
+        parent: object = None,
+    ) -> None:
+        FakeFolderDialog.last_folder = folder
+
+    def exec(self) -> QDialog.DialogCode:
+        return QDialog.DialogCode.Accepted
+
+    @property
+    def folder(self) -> FolderConfig | None:
+        return FakeFolderDialog.result_folder
+
+
+def test_empty_window(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Без папок таблица пуста и действия недоступны."""
+    env = make_env(qtbot, tmp_path)
+
+    assert env.window.table.rowCount() == 0
+    assert env.window.status_label.text() == "Пока нет папок"
+    assert not env.window.edit_button.isEnabled()
+    assert not env.window.remove_button.isEnabled()
+    assert not env.window.scan_button.isEnabled()
+
+
+def test_table_shows_folder(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Строка показывает название, путь, пира, плагин и состояние."""
+    env = make_env(qtbot, tmp_path)
+    env.config.upsert_folder(make_folder(tmp_path, peers=(env.trusted.login,)))
+    env.window.refresh_folders()
+    env.window.refresh_statuses()
+
+    assert env.window.table.rowCount() == 1
+    assert env.window.table.item(0, 0).text() == "Мир"
+    assert env.window.table.item(0, 1).text() == str(tmp_path / "world")
+    assert env.window.table.item(0, 2).text() == "PC-A"
+    assert env.window.table.item(0, 3).text() == "Демо"
+    qtbot.waitUntil(
+        lambda: env.window.table.item(0, 4).text() == "Синхронизировано",
+        timeout=5000,
+    )
+
+
+def test_add_folder_applies_and_saves(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Добавление создаёт папку в Syncthing, пишет метаданные и конфиг."""
+    env = make_env(qtbot, tmp_path)
+    folder = make_folder(tmp_path, peers=(env.trusted.login,))
+    FakeFolderDialog.result_folder = folder
+    monkeypatch.setattr("ui.main_window.FolderDialog", FakeFolderDialog)
+
+    env.window.add_button.click()
+
+    qtbot.waitUntil(lambda: env.config.get_folder(FOLDER_ID) is not None, timeout=5000)
+    assert env.client.folders[FOLDER_ID][2] is FolderType.SEND_RECEIVE
+    assert env.client.folders[FOLDER_ID][3] == (DEVICE_A,)
+    saved = load_config(tmp_path / "config.json")
+    assert saved.get_folder(FOLDER_ID) is not None
+    meta_path = (
+        app_home / "_syncmeta" / "peers" / env.identity.login / "folders" / f"{FOLDER_ID}.json"
+    )
+    assert meta_path.is_file()
+    qtbot.waitUntil(lambda: env.window.table.rowCount() == 1, timeout=5000)
+
+
+def test_edit_folder_updates_config(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Изменение папки сохраняет новый label и folder_id."""
+    folder = make_folder(tmp_path)
+    env = make_env(qtbot, tmp_path, folder=folder)
+    env.window.table.selectRow(0)
+    updated = make_folder(tmp_path)
+    updated.label = "Новый мир"
+    FakeFolderDialog.result_folder = updated
+    monkeypatch.setattr("ui.main_window.FolderDialog", FakeFolderDialog)
+
+    env.window.edit_button.click()
+
+    qtbot.waitUntil(
+        lambda: env.config.get_folder(FOLDER_ID).label == "Новый мир",  # type: ignore[union-attr]
+        timeout=5000,
+    )
+    assert FakeFolderDialog.last_folder is folder
+
+
+def test_remove_folder(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Удаление убирает папку из Syncthing и конфигурации."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: True)
+
+    env.window.remove_button.click()
+
+    qtbot.waitUntil(lambda: env.config.get_folder(FOLDER_ID) is None, timeout=5000)
+    assert env.client.removed == [FOLDER_ID]
+    qtbot.waitUntil(lambda: env.window.table.rowCount() == 0, timeout=5000)
+    assert "удалена" in env.window.status_label.text()
+
+
+def test_remove_folder_cancelled(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отмена подтверждения оставляет папку на месте."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: False)
+
+    env.window.remove_button.click()
+
+    assert env.config.get_folder(FOLDER_ID) is not None
+    assert env.client.removed == []
+
+
+def test_status_refresh(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Состояние Syncthing попадает в колонку и обновляется по кнопке."""
+    folder = make_folder(tmp_path)
+    client = FakeSyncthing()
+    client.statuses[FOLDER_ID] = FolderStatus(FOLDER_ID, "syncing", 0, 0)
+    env = make_env(qtbot, tmp_path, folder=folder, client=client)
+
+    qtbot.waitUntil(
+        lambda: env.window.table.item(0, 4).text() == "Синхронизация…",
+        timeout=5000,
+    )
+
+    client.statuses[FOLDER_ID] = FolderStatus(FOLDER_ID, "idle", 0, 0)
+    qtbot.waitUntil(lambda: not env.window._status_task, timeout=5000)  # type: ignore[attr-defined]
+    env.window.refresh_button.click()
+
+    qtbot.waitUntil(
+        lambda: env.window.table.item(0, 4).text() == "Синхронизировано",
+        timeout=5000,
+    )
+
+
+def test_status_error_is_shown(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Недоступный Syncthing показывается предупреждением и статусом."""
+    client = FakeSyncthing()
+    client.error = "нет связи"
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path), client=client)
+
+    qtbot.waitUntil(
+        lambda: env.window.notifications.count() == 1,
+        timeout=5000,
+    )
+    assert "нет связи" in env.window.status_label.text()
+
+
+def test_selection_fills_checks_and_actions(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Выбор папки показывает проверки и действия её плагинов."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+
+    assert env.window.checks_list.count() == 1
+    assert env.window.checks_list.item(0).text() == "Демо: Состояние"
+    assert env.window.actions_list.item(0).text() == "Демо: Запустить"
+    assert env.window.run_checks_button.isEnabled()
+    assert not env.window.run_action_button.isEnabled()
+
+
+def test_run_checks_ok(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Успешные проверки показываются в результатах."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+
+    env.window.run_checks_button.click()
+
+    qtbot.waitUntil(lambda: env.window.results_list.count() == 1, timeout=5000)
+    assert env.window.results_list.item(0).text().startswith("✓")
+    assert env.window.status_label.text() == "Все проверки пройдены"
+    assert env.plugin.checks_run == 1
+
+
+def test_run_checks_failure(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Проваленная проверка показывает сообщение и счётчик."""
+    env = make_env(
+        qtbot,
+        tmp_path,
+        plugin=DemoPlugin(check_ok=False),
+        folder=make_folder(tmp_path),
+    )
+    env.window.table.selectRow(0)
+
+    env.window.run_checks_button.click()
+
+    qtbot.waitUntil(lambda: env.window.results_list.count() == 1, timeout=5000)
+    text = env.window.results_list.item(0).text()
+    assert text.startswith("✗")
+    assert "не готово" in text
+    assert "Не пройдено проверок: 1" in env.window.status_label.text()
+
+
+def test_run_action(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Действие выполняется после подтверждения и показывает результат."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+    env.window.actions_list.setCurrentRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: True)
+
+    env.window.run_action_button.click()
+
+    qtbot.waitUntil(lambda: env.plugin.actions_run == [FOLDER_ID], timeout=5000)
+    assert "сделано" in env.window.status_label.text()
+
+
+def test_run_action_blocked_by_checks(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Запрет действия показывает причины из проверок."""
+    env = make_env(
+        qtbot,
+        tmp_path,
+        plugin=BlockedPlugin(),
+        folder=make_folder(tmp_path),
+    )
+    env.window.table.selectRow(0)
+    env.window.actions_list.setCurrentRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: True)
+
+    env.window.run_action_button.click()
+
+    qtbot.waitUntil(lambda: env.window.notifications.count() == 1, timeout=5000)
+    assert "нет файла" in env.window.status_label.text()
+    assert "Действие не выполнено" in env.window.status_label.text()
+
+
+def test_scan_folder(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Кнопка пересканирования вызывает Syncthing."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+
+    env.window.scan_button.click()
+
+    qtbot.waitUntil(lambda: env.client.scanned == [FOLDER_ID], timeout=5000)
+    assert env.window.status_label.text() == "Пересканирование запущено."
+
+
+def test_log_receives_records(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Записи logging попадают в журнал окна."""
+    env = make_env(qtbot, tmp_path)
+
+    logging.getLogger("syncmachine.test").warning("тестовая запись")
+
+    qtbot.waitUntil(
+        lambda: "тестовая запись" in env.window.log_view.toPlainText(),
+        timeout=5000,
+    )
+
+
+def test_log_tail_is_loaded(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Старые строки app.log показываются при открытии окна."""
+    log_path = app_home / "logs" / "app.log"
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text("старая строка\n", encoding="utf-8")
+
+    env = make_env(qtbot, tmp_path)
+
+    assert "старая строка" in env.window.log_view.toPlainText()
+
+
+def test_open_missing_log(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Отсутствующий файл журнала даёт понятное сообщение."""
+    env = make_env(qtbot, tmp_path)
+
+    env.window.open_log_button.click()
+
+    assert "Не удалось открыть журнал" in env.window.status_label.text()
+
+
+def test_peers_dialog_ensures_syncmeta(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """После закрытия диалога пиров служебная папка подключается."""
+    env = make_env(qtbot, tmp_path)
+
+    class FakePeersDialog:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def exec(self) -> QDialog.DialogCode:
+            return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr("ui.main_window.PeersDialog", FakePeersDialog)
+
+    env.window.peers_button.click()
+
+    qtbot.waitUntil(lambda: "_syncmeta" in env.client.folders, timeout=5000)
+    assert env.client.folders["_syncmeta"][3] == (DEVICE_A,)
+
+
+def test_settings_accept_reloads_client(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """После сохранения настроек клиент Syncthing создаётся заново."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    config = AppConfig()
+    created: list[SyncthingConfig] = []
+    fake = FakeSyncthing()
+
+    def factory(syncthing: SyncthingConfig) -> FakeSyncthing:
+        created.append(syncthing)
+        return fake
+
+    window = MainWindow(
+        config,
+        store,
+        [],
+        generate_identity(),
+        client_factory=factory,
+        config_path=tmp_path / "config.json",
+        refresh_interval_ms=0,
+    )
+    qtbot.addWidget(window)
+    save_config(
+        AppConfig(syncthing=SyncthingConfig(url="http://127.0.0.1:9999")),
+        tmp_path / "config.json",
+    )
+
+    class FakeSettingsDialog:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def exec(self) -> QDialog.DialogCode:
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr("ui.main_window.SettingsDialog", FakeSettingsDialog)
+
+    window.settings_button.click()
+
+    assert created[-1].url == "http://127.0.0.1:9999"
+
+
+def test_buttons_disabled_without_selection(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Без выбранной строки кнопки редактирования и удаления выключены."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.clearSelection()
+
+    assert not env.window.edit_button.isEnabled()
+    assert not env.window.remove_button.isEnabled()
+    assert not env.window.run_checks_button.isEnabled()
+
+
+def test_placeholder_items_are_not_selectable(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Заглушки в списках не выбираются."""
+    env = make_env(qtbot, tmp_path)
+
+    item = env.window.checks_list.item(0)
+
+    assert item.text() == "Выберите папку в списке."
+    assert not item.flags() & Qt.ItemFlag.ItemIsEnabled

@@ -1,0 +1,154 @@
+"""Применение папок к Syncthing и публикация метаданных.
+
+Сервис не знает про конкретные плагины: он регистрирует устройства, создаёт
+папку, сериализует настройки через ``FolderPlugin`` и пишет файл в
+``_syncmeta``. Конфигурация приложения сохраняется вызывающей стороной.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Protocol
+
+from core import paths
+from core.config import FolderConfig
+from core.errors import SyncMetaError, TrustError
+from core.i18n import tr
+from core.identity import Identity
+from core.peer_store import Peer, PeerStatus, PeerStore
+from core.plugin_base import FolderPlugin
+from core.sync_engine import FolderStatus, FolderType
+from core.sync_meta import (
+    SYNCMETA_FOLDER_ID,
+    build_folder_meta,
+    folder_meta_path,
+    save_folder_meta,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class SyncthingApi(Protocol):
+    """Минимальный набор операций Syncthing, нужный сервису папок."""
+
+    def my_device_id(self) -> str:
+        """Возвращает device ID локального Syncthing."""
+
+    def ensure_device(self, device_id: str, name: str) -> object:
+        """Добавляет устройство или обновляет его имя."""
+
+    def ensure_folder(
+        self,
+        folder_id: str,
+        label: str,
+        path: str,
+        folder_type: FolderType,
+        device_ids: tuple[str, ...],
+    ) -> object:
+        """Создаёт папку или обновляет её параметры."""
+
+    def remove_folder(self, folder_id: str) -> None:
+        """Удаляет папку из Syncthing."""
+
+    def folder_status(self, folder_id: str) -> FolderStatus:
+        """Возвращает состояние синхронизации папки."""
+
+    def scan_folder(self, folder_id: str) -> None:
+        """Просит Syncthing пересканировать папку."""
+
+
+class FolderService:
+    """Создаёт папки в Syncthing и публикует их метаданные."""
+
+    def __init__(
+        self,
+        peer_store: PeerStore,
+        plugins: Sequence[FolderPlugin],
+        syncthing: SyncthingApi,
+        identity: Identity,
+        *,
+        syncmeta_root: Path | None = None,
+    ) -> None:
+        self._peer_store = peer_store
+        self._plugins = {plugin.plugin_id: plugin for plugin in plugins}
+        self._syncthing = syncthing
+        self._identity = identity
+        self._syncmeta_root = (
+            Path(syncmeta_root) if syncmeta_root is not None else paths.syncmeta_dir()
+        )
+
+    @property
+    def syncmeta_root(self) -> Path:
+        """Каталог ``_syncmeta``, с которым работает сервис."""
+        return self._syncmeta_root
+
+    def apply_folder(self, folder: FolderConfig) -> None:
+        """Регистрирует пиров, создаёт папку в Syncthing и пишет метаданные."""
+        folder.validate()
+        peers = self._require_trusted(folder.peers)
+        device_ids: list[str] = []
+        for peer in peers:
+            device_id = self._device_id(peer)
+            self._syncthing.ensure_device(device_id, peer.hostname)
+            device_ids.append(device_id)
+
+        self._syncthing.ensure_folder(
+            folder.folder_id,
+            folder.label,
+            folder.path,
+            FolderType.SEND_RECEIVE,
+            tuple(device_ids),
+        )
+        meta = build_folder_meta(folder, self._identity.login, self._plugins)
+        save_folder_meta(self._syncmeta_root, meta)
+        self.ensure_syncmeta()
+        logger.info(tr("log.folder.saved", folder_id=folder.folder_id))
+
+    def remove_folder(self, folder_id: str) -> None:
+        """Удаляет папку из Syncthing и стирает её метаданные."""
+        self._syncthing.remove_folder(folder_id)
+        path = folder_meta_path(self._syncmeta_root, self._identity.login, folder_id)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise SyncMetaError(
+                tr("error.folder.meta_remove_failed", path=path, error=exc)
+            ) from exc
+        logger.info(tr("log.folder.removed", folder_id=folder_id))
+
+    def ensure_syncmeta(self) -> None:
+        """Создаёт служебную папку ``_syncmeta`` со всеми доверенными пирами."""
+        device_ids: list[str] = []
+        for peer in self._trusted_peers():
+            if not peer.syncthing_device_id:
+                continue
+            self._syncthing.ensure_device(peer.syncthing_device_id, peer.hostname)
+            device_ids.append(peer.syncthing_device_id)
+        self._syncthing.ensure_folder(
+            SYNCMETA_FOLDER_ID,
+            SYNCMETA_FOLDER_ID,
+            str(self._syncmeta_root),
+            FolderType.SEND_RECEIVE,
+            tuple(device_ids),
+        )
+
+    def _trusted_peers(self) -> tuple[Peer, ...]:
+        return tuple(peer for peer in self._peer_store.peers() if peer.status is PeerStatus.TRUSTED)
+
+    def _require_trusted(self, logins: Sequence[str]) -> tuple[Peer, ...]:
+        peers: list[Peer] = []
+        for login in logins:
+            peer = self._peer_store.get(login)
+            if peer is None:
+                raise TrustError(tr("error.folder.peer_unknown", login=login))
+            if peer.status is not PeerStatus.TRUSTED:
+                raise TrustError(tr("error.folder.peer_not_trusted", login=login))
+            peers.append(peer)
+        return tuple(peers)
+
+    def _device_id(self, peer: Peer) -> str:
+        if not peer.syncthing_device_id:
+            raise TrustError(tr("error.folder.peer_no_device", login=peer.login))
+        return peer.syncthing_device_id

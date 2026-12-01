@@ -28,6 +28,9 @@ PEERS_DIR = "peers"
 FOLDERS_DIR = "folders"
 META_SUFFIX = ".json"
 
+# Идентификатор служебной папки Syncthing, в которой лежат метаданные пиров.
+SYNCMETA_FOLDER_ID = "_syncmeta"
+
 _FOLDER_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _META_FILE_PATTERN = re.compile(r"^[0-9a-f]{32}\.json$")
 
