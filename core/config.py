@@ -29,6 +29,12 @@ DEFAULT_TIMEOUT = 10.0
 _FOLDER_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 _LOCALE_PATTERN = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$")
+_THEME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+_ACCENT_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
+_SECTION_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+DEFAULT_THEME = "system"
+DEFAULT_SECTION = "folders"
 
 
 def new_folder_id() -> str:
@@ -153,12 +159,17 @@ class AppConfig:
     syncthing: SyncthingConfig = field(default_factory=SyncthingConfig)
     syncmeta_dir: str | None = None
     locale: str | None = None
+    theme: str = DEFAULT_THEME
+    accent: str | None = None
+    colorblind: bool = False
+    window_geometry: str | None = None
+    last_section: str = DEFAULT_SECTION
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     folders: list[FolderConfig] = field(default_factory=list)
     version: int = CONFIG_VERSION
 
     def validate(self) -> None:
-        """Проверяет версию, Syncthing, плагины и уникальность папок."""
+        """Проверяет версию, Syncthing, плагины, оформление и папки."""
         if self.version != CONFIG_VERSION:
             raise ConfigError(
                 tr(
@@ -176,6 +187,20 @@ class AppConfig:
         if self.locale is not None:
             if not isinstance(self.locale, str) or not _LOCALE_PATTERN.fullmatch(self.locale):
                 raise ConfigError(tr("error.config.locale_invalid", locale=self.locale))
+        if not isinstance(self.theme, str) or not _THEME_PATTERN.fullmatch(self.theme):
+            raise ConfigError(tr("error.config.theme_invalid", theme=self.theme))
+        if self.accent is not None and (
+            not isinstance(self.accent, str) or not _ACCENT_PATTERN.fullmatch(self.accent)
+        ):
+            raise ConfigError(tr("error.config.accent_invalid", accent=self.accent))
+        if not isinstance(self.colorblind, bool):
+            raise ConfigError(tr("error.config.colorblind_not_bool"))
+        if self.window_geometry is not None and not isinstance(self.window_geometry, str):
+            raise ConfigError(tr("error.config.geometry_not_string"))
+        if not isinstance(self.last_section, str) or not _SECTION_PATTERN.fullmatch(
+            self.last_section
+        ):
+            raise ConfigError(tr("error.config.section_invalid", section=self.last_section))
         _validate_plugin_settings(
             self.plugin_settings,
             tr("context.global_settings"),
@@ -219,6 +244,11 @@ class AppConfig:
             "syncthing": self.syncthing.to_dict(),
             "syncmeta_dir": self.syncmeta_dir,
             "locale": self.locale,
+            "theme": self.theme,
+            "accent": self.accent,
+            "colorblind": self.colorblind,
+            "window_geometry": self.window_geometry,
+            "last_section": self.last_section,
             "plugin_settings": self.plugin_settings,
             "folders": [folder.to_dict() for folder in self.folders],
         }
@@ -248,6 +278,26 @@ class AppConfig:
         if locale is not None and not isinstance(locale, str):
             raise ConfigError(tr("error.config.locale_not_string"))
 
+        theme = data.get("theme", DEFAULT_THEME)
+        if not isinstance(theme, str):
+            raise ConfigError(tr("error.config.theme_not_string"))
+
+        accent = data.get("accent")
+        if accent is not None and not isinstance(accent, str):
+            raise ConfigError(tr("error.config.accent_not_string"))
+
+        colorblind = data.get("colorblind", False)
+        if not isinstance(colorblind, bool):
+            raise ConfigError(tr("error.config.colorblind_not_bool"))
+
+        window_geometry = data.get("window_geometry")
+        if window_geometry is not None and not isinstance(window_geometry, str):
+            raise ConfigError(tr("error.config.geometry_not_string"))
+
+        last_section = data.get("last_section", DEFAULT_SECTION)
+        if not isinstance(last_section, str):
+            raise ConfigError(tr("error.config.section_not_string"))
+
         raw_folders = data.get("folders", [])
         if not isinstance(raw_folders, list):
             raise ConfigError(tr("error.config.folders_not_list"))
@@ -256,6 +306,11 @@ class AppConfig:
             syncthing=SyncthingConfig.from_dict(data.get("syncthing", {})),
             syncmeta_dir=syncmeta_dir,
             locale=locale,
+            theme=theme,
+            accent=accent,
+            colorblind=colorblind,
+            window_geometry=window_geometry,
+            last_section=last_section,
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             folders=[FolderConfig.from_dict(item) for item in raw_folders],
             version=version,

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QApplication, QDialog
 from pytestqt.qtbot import QtBot
 
 from core.checks import CheckError, CheckOutcome, CheckReport
@@ -615,3 +615,189 @@ def test_plugin_failures_are_reported(
 
     assert env.window.notifications.count() == 1
     assert "broken" in env.window.notifications._banners[0].title_label.text()
+
+
+def add_second_folder(env: Env, tmp_path: Path) -> FolderConfig:
+    """Добавляет вторую папку для проверки фильтров."""
+    folder = replace(
+        make_folder(tmp_path),
+        folder_id="2" * 32,
+        label="Архив",
+        path=str(tmp_path / "archive"),
+    )
+    env.config.upsert_folder(folder)
+    env.window.refresh_folders()
+    return folder
+
+
+def test_folder_search_filters_rows(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Поиск оставляет только подходящие по названию или пути папки."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    add_second_folder(env, tmp_path)
+    assert env.window.table.rowCount() == 2
+
+    env.window.search_edit.setText("архив")
+
+    assert env.window.table.rowCount() == 1
+    assert env.window.table.item(0, 0).text() == "Архив"
+    assert env.window.status_label.text() == ""
+
+    env.window.search_edit.setText("нет такой")
+
+    assert env.window.table.rowCount() == 0
+    assert env.window.status_label.text() == "Нет папок, подходящих под фильтр."
+
+
+def test_folder_status_filter_and_sort(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Фильтр по состоянию и сортировка работают по кэшу статусов."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    second = add_second_folder(env, tmp_path)
+    qtbot.waitUntil(lambda: not env.window._status_task, timeout=5000)  # type: ignore[attr-defined]
+
+    env.window._status_cache[FOLDER_ID] = ("Синхронизировано", "", "up_to_date")  # type: ignore[attr-defined]
+    env.window._status_cache[second.folder_id] = ("Ошибка", "", "error")  # type: ignore[attr-defined]
+    env.window.refresh_folders()
+
+    env.window.status_filter_combo.setCurrentIndex(env.window.status_filter_combo.findData("error"))
+
+    assert env.window.table.rowCount() == 1
+    assert env.window.table.item(0, 0).text() == "Архив"
+
+    env.window.status_filter_combo.setCurrentIndex(env.window.status_filter_combo.findData("all"))
+    env.window.sort_combo.setCurrentIndex(env.window.sort_combo.findData("label_desc"))
+
+    assert env.window.table.item(0, 0).text() == "Мир"
+    assert env.window.table.item(1, 0).text() == "Архив"
+
+
+def test_stats_chips_and_navigation(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Счётчики и боковая навигация отражают состояние приложения."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+
+    assert "1" in env.window.folders_chip.text()
+    assert "1" in env.window.plugins_chip.text()
+
+    env.window.show_section("log")
+    assert env.window.stack.currentIndex() == 3
+    assert env.config.last_section == "log"
+
+    env.window.show_section("plugins")
+    assert env.window.stack.currentIndex() == 2
+    assert env.window.plugin_view.count() == 1
+
+
+def test_copy_selected_path(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Контекстное действие копирует путь выбранной папки."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+
+    env.window.copy_selected_path()
+
+    assert QApplication.clipboard().text() == str(tmp_path / "world")
+    assert env.window.status_label.text() == "Путь скопирован в буфер обмена."
+
+
+def test_log_search_filter_and_pause(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Журнал фильтруется по уровню и поиску, пауза останавливает вывод."""
+    env = make_env(qtbot, tmp_path)
+    logger = logging.getLogger("syncmachine.test.ui")
+    logger.info("альфа")
+    logger.warning("бета")
+    logger.error("гамма")
+    qtbot.waitUntil(lambda: "гамма" in env.window.log_view.toPlainText(), timeout=5000)
+
+    env.window.log_search_edit.setText("бета")
+
+    text = env.window.log_view.toPlainText()
+    assert "бета" in text
+    assert "альфа" not in text
+
+    env.window.log_search_edit.clear()
+    env.window.log_level_combo.setCurrentIndex(env.window.log_level_combo.findData("error"))
+
+    text = env.window.log_view.toPlainText()
+    assert "гамма" in text
+    assert "альфа" not in text
+
+    env.window._toggle_log_pause()  # type: ignore[attr-defined]
+    logger.error("дельта")
+    assert "дельта" not in env.window.log_view.toPlainText()
+
+    env.window._toggle_log_pause()  # type: ignore[attr-defined]
+    assert "дельта" in env.window.log_view.toPlainText()
+
+
+def test_theme_applies_and_geometry_is_saved(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Тема применяется глобально, а геометрия сохраняется при закрытии."""
+    env = make_env(qtbot, tmp_path)
+    env.window._config.theme = "light"  # type: ignore[attr-defined]
+    env.window._config.accent = "#123456"  # type: ignore[attr-defined]
+    env.window._apply_theme()  # type: ignore[attr-defined]
+
+    stylesheet = QApplication.instance().styleSheet()
+    assert "#123456" in stylesheet
+
+    env.window.show_section("log")
+    env.window.close()
+
+    saved = load_config(tmp_path / "config.json")
+    assert saved.theme == "light"
+    assert saved.accent == "#123456"
+    assert saved.last_section == "log"
+    assert saved.window_geometry
+
+
+def test_settings_drawer_updates_window(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Сохранение в выдвижной панели применяет тему и пишет конфиг."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+
+    env.window.open_settings_drawer()
+    assert env.window.drawer.is_open
+
+    env.window.drawer.form.theme_combo.setCurrentIndex(
+        env.window.drawer.form.theme_combo.findData("olive")
+    )
+    env.window.drawer.form.set_accent("#abcdef")
+    env.window.drawer.save()
+
+    qtbot.waitUntil(lambda: not env.window.drawer.is_open, timeout=2000)
+    assert env.window._config.theme == "olive"  # type: ignore[attr-defined]
+    assert "#abcdef" in QApplication.instance().styleSheet()
+    assert load_config(tmp_path / "config.json").theme == "olive"
+
+
+def test_shortcut_focuses_folder_search(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Ctrl+F переключает на папки и ставит фокус в поиск."""
+    env = make_env(qtbot, tmp_path)
+    env.window.show_section("log")
+    env.window.search_edit.setText("мир")
+
+    shortcut = next(
+        item
+        for item in env.window._shortcuts  # type: ignore[attr-defined]
+        if item.key().toString() == "Ctrl+F"
+    )
+    shortcut.activated.emit()
+
+    assert env.window.stack.currentIndex() == 0
+    assert env.window.search_edit.selectedText() == "мир"

@@ -11,6 +11,8 @@ import pytest
 
 from core.config import (
     CONFIG_VERSION,
+    DEFAULT_SECTION,
+    DEFAULT_THEME,
     AppConfig,
     FolderConfig,
     SyncthingConfig,
@@ -267,3 +269,101 @@ def test_new_folder_id_is_valid() -> None:
     folder_id = new_folder_id()
     assert len(folder_id) == 32
     int(folder_id, 16)
+
+
+def test_ui_preferences_defaults() -> None:
+    """Оформление по умолчанию: системная тема и раздел папок."""
+    config = AppConfig()
+    assert config.theme == DEFAULT_THEME
+    assert config.accent is None
+    assert config.colorblind is False
+    assert config.window_geometry is None
+    assert config.last_section == DEFAULT_SECTION
+
+
+def test_ui_preferences_roundtrip(tmp_path: Path) -> None:
+    """Тема, акцент, геометрия и раздел сохраняются без потерь."""
+    config = AppConfig(
+        theme="oled",
+        accent="#12AB34",
+        colorblind=True,
+        window_geometry="AAAA",
+        last_section="log",
+    )
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+
+    assert loaded.theme == "oled"
+    assert loaded.accent == "#12AB34"
+    assert loaded.colorblind is True
+    assert loaded.window_geometry == "AAAA"
+    assert loaded.last_section == "log"
+
+
+def test_missing_ui_preferences_use_defaults(tmp_path: Path) -> None:
+    """Старый конфиг без полей оформления читается с умолчаниями."""
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"version": 1, "folders": []}), encoding="utf-8")
+    loaded = load_config(path)
+
+    assert loaded.theme == DEFAULT_THEME
+    assert loaded.accent is None
+    assert loaded.colorblind is False
+    assert loaded.last_section == DEFAULT_SECTION
+
+
+@pytest.mark.parametrize("theme", ["", "Dark!", "тема", 5, None])
+def test_invalid_theme_rejected(theme: object) -> None:
+    """Тема должна быть коротким машинным именем."""
+    with pytest.raises(ConfigError, match="тем"):
+        AppConfig(theme=theme).validate()  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("accent", ["red", "#12345", "#1234567", "12ab34"])
+def test_invalid_accent_rejected(accent: str) -> None:
+    """Акцент допускается только в формате #rrggbb."""
+    with pytest.raises(ConfigError, match="акцент"):
+        AppConfig(accent=accent).validate()
+
+
+def test_colorblind_must_be_bool() -> None:
+    """Флаг режима для дальтоников не принимает строки и числа."""
+    with pytest.raises(ConfigError, match="логическим"):
+        AppConfig(colorblind="yes").validate()  # type: ignore[arg-type]
+
+
+def test_geometry_must_be_string() -> None:
+    """Геометрия окна хранится строкой base64."""
+    with pytest.raises(ConfigError, match="строкой"):
+        AppConfig(window_geometry=123).validate()  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("section", ["", "Folders!", "раздел"])
+def test_invalid_section_rejected(section: str) -> None:
+    """Раздел интерфейса проверяется по формату."""
+    with pytest.raises(ConfigError, match="раздел"):
+        AppConfig(last_section=section).validate()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("theme", 5),
+        ("accent", 5),
+        ("colorblind", "yes"),
+        ("window_geometry", 5),
+        ("last_section", 5),
+    ],
+)
+def test_ui_preferences_types_checked_on_load(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    """Некорректные типы полей оформления не доходят до валидации."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"version": 1, "folders": [], field: value}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        load_config(path)

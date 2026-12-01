@@ -85,6 +85,7 @@ def build_app(
     setup_logging()
     app.setApplicationName(paths.APP_NAME)
     app.setApplicationDisplayName(paths.APP_NAME)
+    app.setStyle("Fusion")
 
     config = load_or_create_config()
     _apply_locale(config)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -47,9 +48,11 @@ class NotificationBanner(QFrame):
 
         self.accept_button = QPushButton(tr("ui.notifications.accept"), self)
         self.reject_button = QPushButton(tr("ui.notifications.reject"), self)
+        self.copy_button = QPushButton(tr("ui.common.copy"), self)
         self.close_button = QPushButton(tr("ui.common.close"), self)
         self.accept_button.clicked.connect(self._accept)
         self.reject_button.clicked.connect(self._reject)
+        self.copy_button.clicked.connect(self._copy)
         self.close_button.clicked.connect(self._close)
 
         buttons = QHBoxLayout()
@@ -57,6 +60,7 @@ class NotificationBanner(QFrame):
             buttons.addWidget(self.accept_button)
             buttons.addWidget(self.reject_button)
         buttons.addStretch(1)
+        buttons.addWidget(self.copy_button)
         buttons.addWidget(self.close_button)
 
         layout = QVBoxLayout(self)
@@ -69,6 +73,11 @@ class NotificationBanner(QFrame):
 
     def _reject(self) -> None:
         self.rejected.emit()
+
+    def _copy(self) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(f"{self.title_label.text()}\n{self.message_label.text()}")
 
     def _close(self) -> None:
         self.dismissed.emit()

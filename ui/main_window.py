@@ -1,8 +1,10 @@
-"""Главное окно: папки, статусы, проверки, действия и журнал.
+"""Главное окно: боковая навигация, папки, плагины и журнал.
 
 Долгие операции — обновление статусов Syncthing, сохранение и удаление папки,
 проверки и действия плагинов — идут через ``TaskRunner``. Журнал подписан на
 стандартный ``logging`` и получает записи сигналом из рабочих потоков.
+Настройки открываются справа выдвижной панелью; отдельное окно сохранено как
+альтернативный режим.
 """
 
 from __future__ import annotations
@@ -11,19 +13,25 @@ import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices
+from PySide6.QtCore import QByteArray, QObject, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QComboBox,
     QDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -47,6 +55,8 @@ from ui.folder_dialog import FolderDialog
 from ui.notifications import NotificationStack, confirm
 from ui.peers_dialog import PeersDialog
 from ui.settings_dialog import SettingsDialog
+from ui.settings_drawer import SettingsDrawer
+from ui.theme import build_stylesheet, resolve_theme, status_color
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +69,19 @@ _STATUS_KEYS = {
     SyncState.ERROR: "ui.status.error",
 }
 
+_STATUS_ORDER = {
+    "error": 0,
+    "out_of_sync": 1,
+    "syncing": 2,
+    "up_to_date": 3,
+    "unknown": 4,
+}
+
+_SECTIONS = ("folders", "peers", "plugins", "log")
+_SECTION_INDEX = {"folders": 0, "peers": 1, "plugins": 2, "log": 3}
+
 _LOG_TAIL_LINES = 200
+_LOG_MAX_LINES = 2000
 
 
 class _LogEmitter(QObject):
@@ -122,10 +144,18 @@ class MainWindow(QMainWindow):
         self._last_status_error: str | None = None
         self._checks_available = False
         self._actions_available = False
+        self._status_cache: dict[str, tuple[str, str, str]] = {}
+        self._raw_log_lines: list[str] = []
+        self._log_paused = False
+        self._palette = resolve_theme(config.theme)
+        self._section = config.last_section if config.last_section in _SECTIONS else "folders"
 
         self.setWindowTitle(tr("ui.main.title"))
-        self.resize(980, 720)
+        self.resize(1120, 760)
         self._build_ui()
+        self._restore_geometry()
+        self._apply_theme()
+        self._install_shortcuts()
 
         self._log_emitter = _LogEmitter(self)
         self._log_handler: QtLogHandler | None = QtLogHandler(self._log_emitter)
@@ -135,6 +165,9 @@ class MainWindow(QMainWindow):
 
         self.refresh_folders()
         self.refresh_statuses()
+        self.show_section(self._section)
+        if config.last_section == "settings":
+            QTimer.singleShot(0, self.open_settings_drawer)
 
         self._timer = QTimer(self)
         if refresh_interval_ms > 0:
@@ -146,19 +179,122 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
+        outer = QHBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        self.notifications = NotificationStack(central)
-        layout.addWidget(self.notifications)
+        self.sidebar = self._build_sidebar(central)
+        outer.addWidget(self.sidebar)
+
+        content = QWidget(central)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(16, 12, 16, 8)
+        self.notifications = NotificationStack(content)
+        content_layout.addWidget(self.notifications)
+
+        self.stack = QStackedWidget(content)
+        self.folders_page = self._build_folders_page()
+        self.peers_page = self._build_peers_page()
+        self.plugins_page = self._build_plugins_page()
+        self.log_page = self._build_log_page()
+        for page in (self.folders_page, self.peers_page, self.plugins_page, self.log_page):
+            self.stack.addWidget(page)
+        content_layout.addWidget(self.stack, 1)
+        outer.addWidget(content, 1)
+
+        self.drawer = SettingsDrawer(
+            self._config,
+            self._plugin_list,
+            self._identity,
+            central,
+            client_factory=self._client_factory,
+            config_path=self._config_path,
+        )
+        self.drawer.saved.connect(self._settings_saved)
+        self.drawer.open_window_requested.connect(self.open_settings)
+        outer.addWidget(self.drawer)
+
+        self.status_label = QLabel("", self)
+        self.status_label.setWordWrap(True)
+        self.statusBar().addWidget(self.status_label, 1)
+
+        self._update_buttons()
+
+    def _build_sidebar(self, parent: QWidget) -> QFrame:
+        sidebar = QFrame(parent)
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(208)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(12, 18, 12, 12)
+        layout.setSpacing(6)
+
+        brand = QLabel("SyncMachine", sidebar)
+        brand.setObjectName("brand")
+        tagline = QLabel(tr("ui.main.tagline"), sidebar)
+        tagline.setObjectName("hint")
+        tagline.setWordWrap(True)
+        layout.addWidget(brand)
+        layout.addWidget(tagline)
+        layout.addSpacing(14)
+
+        self.nav_folders = self._nav_button(sidebar, tr("ui.main.nav_folders"), "folders")
+        self.nav_peers = self._nav_button(sidebar, tr("ui.main.nav_peers"), "peers")
+        self.nav_plugins = self._nav_button(sidebar, tr("ui.main.nav_plugins"), "plugins")
+        self.nav_log = self._nav_button(sidebar, tr("ui.main.nav_log"), "log")
+        for button in (self.nav_folders, self.nav_peers, self.nav_plugins, self.nav_log):
+            layout.addWidget(button)
+
+        self.nav_settings = QPushButton(tr("ui.main.nav_settings"), sidebar)
+        self.nav_settings.setObjectName("navButton")
+        self.nav_settings.clicked.connect(self.open_settings_drawer)
+        layout.addWidget(self.nav_settings)
+        layout.addStretch(1)
+
+        self.connection_label = QLabel(tr("ui.main.connection_unknown"), sidebar)
+        self.connection_label.setObjectName("syncUnknown")
+        self.connection_label.setWordWrap(True)
+        layout.addWidget(self.connection_label)
+        return sidebar
+
+    def _nav_button(self, parent: QWidget, text: str, section: str) -> QPushButton:
+        button = QPushButton(text, parent)
+        button.setObjectName("navButton")
+        button.setCheckable(True)
+        button.setAutoExclusive(True)
+        button.clicked.connect(lambda _checked=False, key=section: self.show_section(key))
+        return button
+
+    def _build_folders_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        header = QHBoxLayout()
+        title = QLabel(tr("ui.main.folders"), page)
+        title.setObjectName("pageTitle")
+        self.folders_chip = QLabel("", page)
+        self.folders_chip.setObjectName("chip")
+        self.peers_chip = QLabel("", page)
+        self.peers_chip.setObjectName("chip")
+        self.plugins_chip = QLabel("", page)
+        self.plugins_chip.setObjectName("chip")
+        header.addWidget(title)
+        header.addSpacing(12)
+        header.addWidget(self.folders_chip)
+        header.addWidget(self.peers_chip)
+        header.addWidget(self.plugins_chip)
+        header.addStretch(1)
+        layout.addLayout(header)
 
         buttons = QHBoxLayout()
-        self.add_button = QPushButton(tr("ui.main.add_folder"), central)
-        self.edit_button = QPushButton(tr("ui.common.edit"), central)
-        self.remove_button = QPushButton(tr("ui.main.remove_folder"), central)
-        self.scan_button = QPushButton(tr("ui.main.scan"), central)
-        self.refresh_button = QPushButton(tr("ui.main.refresh"), central)
-        self.peers_button = QPushButton(tr("ui.main.peers"), central)
-        self.settings_button = QPushButton(tr("ui.main.settings"), central)
+        self.add_button = QPushButton(tr("ui.main.add_folder"), page)
+        self.add_button.setObjectName("primary")
+        self.edit_button = QPushButton(tr("ui.common.edit"), page)
+        self.remove_button = QPushButton(tr("ui.main.remove_folder"), page)
+        self.scan_button = QPushButton(tr("ui.main.scan"), page)
+        self.refresh_button = QPushButton(tr("ui.main.refresh"), page)
+        self.peers_button = QPushButton(tr("ui.main.peers"), page)
+        self.settings_button = QPushButton(tr("ui.main.settings"), page)
         self.add_button.clicked.connect(self.add_folder)
         self.edit_button.clicked.connect(self.edit_folder)
         self.remove_button.clicked.connect(self.remove_folder)
@@ -179,7 +315,40 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.settings_button)
         layout.addLayout(buttons)
 
-        self.table = QTableWidget(0, 5, central)
+        filters = QHBoxLayout()
+        self.search_edit = QLineEdit(page)
+        self.search_edit.setPlaceholderText(tr("ui.main.search_placeholder"))
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(lambda _text: self.refresh_folders())
+        self.status_filter_combo = QComboBox(page)
+        self.status_filter_combo.addItem(tr("ui.main.filter_all"), "all")
+        for state in (
+            SyncState.UP_TO_DATE,
+            SyncState.SYNCING,
+            SyncState.OUT_OF_SYNC,
+            SyncState.ERROR,
+        ):
+            self.status_filter_combo.addItem(tr(_STATUS_KEYS[state]), str(state))
+        self.status_filter_combo.currentIndexChanged.connect(lambda _index: self.refresh_folders())
+        self.sort_combo = QComboBox(page)
+        self.sort_combo.addItem(tr("ui.main.sort_label_asc"), "label_asc")
+        self.sort_combo.addItem(tr("ui.main.sort_label_desc"), "label_desc")
+        self.sort_combo.addItem(tr("ui.main.sort_path"), "path")
+        self.sort_combo.addItem(tr("ui.main.sort_status"), "status")
+        self.sort_combo.currentIndexChanged.connect(lambda _index: self.refresh_folders())
+        filters.addWidget(self.search_edit, 1)
+        filters.addWidget(self.status_filter_combo)
+        filters.addWidget(self.sort_combo)
+        layout.addLayout(filters)
+
+        self.empty_label = QLabel(tr("ui.main.empty_hint"), page)
+        self.empty_label.setObjectName("hint")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.hide()
+        layout.addWidget(self.empty_label)
+
+        self.table = QTableWidget(0, 5, page)
         self.table.setHorizontalHeaderLabels(
             [
                 tr("ui.folder.label"),
@@ -195,10 +364,13 @@ class MainWindow(QMainWindow):
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
-        layout.addWidget(self.table, 3)
+        self.table.itemDoubleClicked.connect(lambda _item: self.edit_folder())
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_table_menu)
+        layout.addWidget(self.table, 4)
 
         middle = QHBoxLayout()
-        checks_group = QGroupBox(tr("ui.checks.title"), central)
+        checks_group = QGroupBox(tr("ui.checks.title"), page)
         checks_layout = QVBoxLayout(checks_group)
         self.checks_list = QListWidget(checks_group)
         self.run_checks_button = QPushButton(tr("ui.checks.run"), checks_group)
@@ -206,7 +378,7 @@ class MainWindow(QMainWindow):
         checks_layout.addWidget(self.checks_list, 1)
         checks_layout.addWidget(self.run_checks_button)
 
-        actions_group = QGroupBox(tr("ui.actions.title"), central)
+        actions_group = QGroupBox(tr("ui.actions.title"), page)
         actions_layout = QVBoxLayout(actions_group)
         self.actions_list = QListWidget(actions_group)
         self.actions_list.itemSelectionChanged.connect(self._update_buttons)
@@ -217,37 +389,152 @@ class MainWindow(QMainWindow):
 
         middle.addWidget(checks_group, 1)
         middle.addWidget(actions_group, 1)
-        layout.addLayout(middle, 2)
+        layout.addLayout(middle, 3)
 
-        results_group = QGroupBox(tr("ui.main.results"), central)
+        results_group = QGroupBox(tr("ui.main.results"), page)
         results_layout = QVBoxLayout(results_group)
         self.results_list = QListWidget(results_group)
         results_layout.addWidget(self.results_list)
         layout.addWidget(results_group, 2)
+        return page
 
-        log_group = QGroupBox(tr("ui.main.log"), central)
-        log_layout = QVBoxLayout(log_group)
-        self.log_view = QPlainTextEdit(log_group)
+    def _build_peers_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel(tr("ui.main.peers"), page)
+        title.setObjectName("pageTitle")
+        hint = QLabel(tr("ui.main.peers_hint"), page)
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        self.peer_view = QListWidget(page)
+        self.open_peers_button = QPushButton(tr("ui.main.open_peers"), page)
+        self.open_peers_button.clicked.connect(self.open_peers)
+        layout.addWidget(title)
+        layout.addWidget(hint)
+        layout.addWidget(self.peer_view, 1)
+        layout.addWidget(self.open_peers_button)
+        return page
+
+    def _build_plugins_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel(tr("ui.main.plugins"), page)
+        title.setObjectName("pageTitle")
+        hint = QLabel(tr("ui.main.plugins_hint"), page)
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        self.plugins_count_label = QLabel("", page)
+        self.plugins_count_label.setObjectName("chip")
+        self.plugin_view = QListWidget(page)
+        layout.addWidget(title)
+        layout.addWidget(hint)
+        layout.addWidget(self.plugins_count_label)
+        layout.addWidget(self.plugin_view, 1)
+        return page
+
+    def _build_log_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel(tr("ui.main.log"), page)
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+
+        filters = QHBoxLayout()
+        self.log_level_combo = QComboBox(page)
+        for key, label in (
+            ("all", "ui.main.log_all"),
+            ("debug", "ui.main.log_debug"),
+            ("info", "ui.main.log_info"),
+            ("warning", "ui.main.log_warning"),
+            ("error", "ui.main.log_error"),
+        ):
+            self.log_level_combo.addItem(tr(label), key)
+        self.log_level_combo.currentIndexChanged.connect(lambda _index: self._refresh_log_view())
+        self.log_search_edit = QLineEdit(page)
+        self.log_search_edit.setPlaceholderText(tr("ui.main.log_search_placeholder"))
+        self.log_search_edit.setClearButtonEnabled(True)
+        self.log_search_edit.textChanged.connect(lambda _text: self._refresh_log_view())
+        self.log_pause_button = QPushButton(tr("ui.main.log_pause"), page)
+        self.log_pause_button.clicked.connect(self._toggle_log_pause)
+        self.log_clear_button = QPushButton(tr("ui.main.log_clear"), page)
+        self.log_clear_button.clicked.connect(self._clear_log)
+        self.open_log_button = QPushButton(tr("ui.main.open_log"), page)
+        self.open_log_button.clicked.connect(self.open_log)
+        filters.addWidget(self.log_level_combo)
+        filters.addWidget(self.log_search_edit, 1)
+        filters.addWidget(self.log_pause_button)
+        filters.addWidget(self.log_clear_button)
+        filters.addWidget(self.open_log_button)
+        layout.addLayout(filters)
+
+        self.log_view = QPlainTextEdit(page)
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(500)
-        self.open_log_button = QPushButton(tr("ui.main.open_log"), log_group)
-        self.open_log_button.clicked.connect(self.open_log)
-        log_layout.addWidget(self.log_view, 1)
-        log_layout.addWidget(self.open_log_button)
-        layout.addWidget(log_group, 3)
+        layout.addWidget(self.log_view, 1)
+        return page
 
-        self.status_label = QLabel("", central)
-        self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
+    def _install_shortcuts(self) -> None:
+        self._shortcuts = [
+            self._shortcut("Ctrl+N", self.add_folder),
+            self._shortcut("F2", self.edit_folder),
+            self._shortcut("Delete", self.remove_folder),
+            self._shortcut("F5", self.refresh_statuses),
+            self._shortcut("Ctrl+F", self._focus_search),
+            self._shortcut("Ctrl+,", self.open_settings_drawer),
+            self._shortcut("Ctrl+L", lambda: self.show_section("log")),
+        ]
 
-        self._update_buttons()
+    def _shortcut(self, key: str, callback: Callable[[], None]) -> QShortcut:
+        shortcut = QShortcut(QKeySequence(key), self)
+        shortcut.activated.connect(callback)
+        return shortcut
+
+    # --- навигация -------------------------------------------------------------
+
+    def show_section(self, section: str) -> None:
+        """Переключает страницу и запоминает выбранный раздел."""
+        if section not in _SECTIONS:
+            section = "folders"
+        self._section = section
+        self._config.last_section = section
+        self.stack.setCurrentIndex(_SECTION_INDEX[section])
+        button = {
+            "folders": self.nav_folders,
+            "peers": self.nav_peers,
+            "plugins": self.nav_plugins,
+            "log": self.nav_log,
+        }[section]
+        button.setChecked(True)
+        if section == "log":
+            self._refresh_log_view()
+
+    def _focus_search(self) -> None:
+        self.show_section("folders")
+        self.search_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def _text_input_focused(self) -> bool:
+        widget = QApplication.focusWidget()
+        return isinstance(widget, (QLineEdit, QPlainTextEdit))
+
+    def open_settings_drawer(self) -> None:
+        """Показывает правую панель настроек."""
+        self.drawer.set_config(self._config)
+        self.drawer.open_drawer()
 
     # --- таблица папок ---------------------------------------------------------
 
-    def refresh_folders(self) -> None:
-        """Перечитывает список папок из конфигурации и заполняет таблицу."""
+    def refresh_folders(self, *, preserve_details: bool = False) -> None:
+        """Перечитывает список папок из конфигурации и заполняет таблицу.
+
+        ``preserve_details`` используется фоновым обновлением статусов: если
+        выбранная папка не изменилась, результаты проверок не сбрасываются.
+        """
         selected = self.selected_folder_id()
-        folders = list(self._config.folders)
+        folders = self._visible_folders()
         self.table.blockSignals(True)
         self.table.setRowCount(len(folders))
         for row, folder in enumerate(folders):
@@ -257,7 +544,16 @@ class MainWindow(QMainWindow):
             self.table.setItem(row, 1, QTableWidgetItem(folder.path))
             self.table.setItem(row, 2, QTableWidgetItem(self._peer_names(folder)))
             self.table.setItem(row, 3, QTableWidgetItem(self._plugin_titles(folder)))
-            self.table.setItem(row, 4, QTableWidgetItem(tr("ui.status.unknown")))
+            status_text, tooltip, state = self._status_cache.get(
+                folder.folder_id,
+                (tr("ui.status.unknown"), "", "unknown"),
+            )
+            state_item = QTableWidgetItem(status_text)
+            state_item.setToolTip(tooltip)
+            state_item.setForeground(
+                QColor(status_color(state, self._palette, self._config.colorblind))
+            )
+            self.table.setItem(row, 4, state_item)
         self.table.blockSignals(False)
         self.table.resizeColumnsToContents()
 
@@ -265,9 +561,53 @@ class MainWindow(QMainWindow):
             row = self._row_for(selected)
             if row >= 0:
                 self.table.selectRow(row)
-        if not folders:
-            self._show_status(tr("ui.main.no_folders"))
-        self._on_selection_changed()
+        self._update_stats()
+        self._refresh_peers_page()
+        self._refresh_plugins_page()
+        self._update_empty_state(bool(self._config.folders), bool(folders))
+        if not preserve_details or selected != self.selected_folder_id():
+            self._on_selection_changed()
+        else:
+            self._update_buttons()
+
+    def _visible_folders(self) -> list[FolderConfig]:
+        folders = list(self._config.folders)
+        query = self.search_edit.text().strip().casefold()
+        if query:
+            folders = [
+                folder
+                for folder in folders
+                if query in folder.label.casefold() or query in folder.path.casefold()
+            ]
+
+        status_filter = self.status_filter_combo.currentData()
+        if isinstance(status_filter, str) and status_filter != "all":
+            folders = [
+                folder for folder in folders if self._state_for(folder.folder_id) == status_filter
+            ]
+
+        sort_key = self.sort_combo.currentData()
+        if sort_key == "label_desc":
+            folders.sort(
+                key=lambda folder: (folder.label.casefold(), folder.path.casefold()),
+                reverse=True,
+            )
+        elif sort_key == "path":
+            folders.sort(key=lambda folder: folder.path.casefold())
+        elif sort_key == "status":
+            folders.sort(
+                key=lambda folder: (
+                    _STATUS_ORDER.get(self._state_for(folder.folder_id), 99),
+                    folder.label.casefold(),
+                )
+            )
+        else:
+            folders.sort(key=lambda folder: (folder.label.casefold(), folder.path.casefold()))
+        return folders
+
+    def _state_for(self, folder_id: str) -> str:
+        entry = self._status_cache.get(folder_id)
+        return entry[2] if entry is not None else "unknown"
 
     def selected_folder_id(self) -> str | None:
         """Идентификатор выбранной папки или ``None``."""
@@ -305,6 +645,107 @@ class MainWindow(QMainWindow):
             plugin = self._plugins.get(plugin_id)
             titles.append(plugin.title if plugin is not None else plugin_id)
         return ", ".join(titles) or "—"
+
+    def _update_stats(self) -> None:
+        self.folders_chip.setText(tr("ui.main.stats_folders", count=len(self._config.folders)))
+        self.peers_chip.setText(tr("ui.main.stats_peers", count=len(self._peer_store.peers())))
+        self.plugins_chip.setText(tr("ui.main.stats_plugins", count=len(self._plugin_list)))
+
+    def _update_empty_state(self, has_folders: bool, has_visible: bool) -> None:
+        if not has_folders:
+            self.empty_label.setText(tr("ui.main.empty_hint"))
+            self.empty_label.show()
+            self._show_status(tr("ui.main.no_folders"))
+        elif not has_visible:
+            self.empty_label.setText(tr("ui.main.no_matches"))
+            self.empty_label.show()
+            self._show_status(tr("ui.main.no_matches"))
+        else:
+            self.empty_label.hide()
+
+    def _refresh_peers_page(self) -> None:
+        self.peer_view.clear()
+        peers = self._peer_store.peers()
+        if not peers:
+            item = QListWidgetItem(tr("ui.main.peers_empty"))
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.peer_view.addItem(item)
+            return
+        for peer in peers:
+            status_key = {
+                "pending": "ui.peer_status.pending",
+                "trusted": "ui.peer_status.trusted",
+                "rejected": "ui.peer_status.rejected",
+            }.get(str(peer.status), "ui.peer_status.pending")
+            self.peer_view.addItem(
+                tr(
+                    "ui.main.peer_line",
+                    hostname=peer.hostname,
+                    login=peer.login,
+                    status=tr(status_key),
+                )
+            )
+
+    def _refresh_plugins_page(self) -> None:
+        self.plugin_view.clear()
+        self.plugins_count_label.setText(tr("ui.main.plugins_loaded", count=len(self._plugin_list)))
+        if not self._plugin_list:
+            item = QListWidgetItem(tr("ui.main.plugins_empty"))
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.plugin_view.addItem(item)
+            return
+        for plugin in self._plugin_list:
+            self.plugin_view.addItem(
+                tr("ui.settings.plugin_line", title=plugin.title, plugin_id=plugin.plugin_id)
+            )
+
+    def _show_table_menu(self, position: QPoint) -> None:
+        row = self.table.rowAt(position.y())
+        if row < 0:
+            return
+        self.table.selectRow(row)
+        menu = QMenu(self)
+        edit_action = menu.addAction(tr("ui.common.edit"))
+        scan_action = menu.addAction(tr("ui.main.scan"))
+        open_action = menu.addAction(tr("ui.main.open_folder"))
+        copy_action = menu.addAction(tr("ui.main.copy_path"))
+        menu.addSeparator()
+        remove_action = menu.addAction(tr("ui.main.remove_folder"))
+        chosen = menu.exec(self.table.viewport().mapToGlobal(position))
+        if chosen is edit_action:
+            self.edit_folder()
+        elif chosen is scan_action:
+            self.scan_folder()
+        elif chosen is open_action:
+            self.open_selected_folder()
+        elif chosen is copy_action:
+            self.copy_selected_path()
+        elif chosen is remove_action:
+            self.remove_folder()
+
+    def open_selected_folder(self) -> None:
+        """Открывает каталог выбранной папки системным файловым менеджером."""
+        folder = self.selected_folder()
+        if folder is None:
+            self._show_status(tr("ui.main.no_selection"))
+            return
+        path = Path(folder.path).expanduser()
+        if not path.is_dir():
+            self._show_status(tr("ui.main.open_folder_failed", error=path), error=True)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self._show_status(tr("ui.main.open_folder_failed", error=path), error=True)
+
+    def copy_selected_path(self) -> None:
+        """Копирует путь выбранной папки в буфер обмена."""
+        folder = self.selected_folder()
+        if folder is None:
+            self._show_status(tr("ui.main.no_selection"))
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(folder.path)
+        self._show_status(tr("ui.main.path_copied"))
 
     # --- проверки и действия ---------------------------------------------------
 
@@ -501,6 +942,8 @@ class MainWindow(QMainWindow):
 
     def remove_folder(self) -> None:
         """Удаляет выбранную папку после подтверждения."""
+        if self._text_input_focused():
+            return
         folder = self.selected_folder()
         if folder is None:
             self._show_status(tr("ui.main.no_selection"))
@@ -585,7 +1028,10 @@ class MainWindow(QMainWindow):
 
     def refresh_statuses(self) -> None:
         """Запрашивает состояние папок у Syncthing в фоне."""
-        if self._status_task or not self._config.folders:
+        if self._status_task:
+            return
+        if not self._config.folders:
+            self._set_connection("unknown")
             return
         client = self._client
         folders = tuple(self._config.folders)
@@ -600,8 +1046,8 @@ class MainWindow(QMainWindow):
         self,
         client: SyncthingApi,
         folders: tuple[FolderConfig, ...],
-    ) -> tuple[dict[str, tuple[str, str]], str | None]:
-        statuses: dict[str, tuple[str, str]] = {}
+    ) -> tuple[dict[str, tuple[str, str, str]], str | None]:
+        statuses: dict[str, tuple[str, str, str]] = {}
         first_error: str | None = None
         for folder in folders:
             try:
@@ -609,15 +1055,16 @@ class MainWindow(QMainWindow):
             except SyncEngineError as exc:
                 if first_error is None:
                     first_error = str(exc)
-                statuses[folder.folder_id] = (tr("ui.status.unknown"), str(exc))
+                statuses[folder.folder_id] = (tr("ui.status.unknown"), str(exc), "error")
                 continue
-            text = tr(_STATUS_KEYS.get(status.app_state(), "ui.status.unknown"))
+            state = status.app_state()
+            text = tr(_STATUS_KEYS.get(state, "ui.status.unknown"))
             tooltip = status.error_message or tr(
                 "ui.main.status_tooltip",
                 need=status.need_bytes,
                 total=status.global_bytes,
             )
-            statuses[folder.folder_id] = (text, tooltip)
+            statuses[folder.folder_id] = (text, tooltip, str(state))
         return statuses, first_error
 
     def _statuses_ready(self, result: object) -> None:
@@ -626,31 +1073,46 @@ class MainWindow(QMainWindow):
             return
         statuses, error = result
         if isinstance(statuses, dict):
-            for row in range(self.table.rowCount()):
-                label_item = self.table.item(row, 0)
-                state_item = self.table.item(row, 4)
-                if label_item is None or state_item is None:
-                    continue
-                folder_id = label_item.data(Qt.ItemDataRole.UserRole)
-                if not isinstance(folder_id, str) or folder_id not in statuses:
-                    continue
-                text, tooltip = statuses[folder_id]
-                state_item.setText(text)
-                state_item.setToolTip(tooltip)
+            for folder_id, entry in statuses.items():
+                if isinstance(folder_id, str) and isinstance(entry, tuple) and len(entry) == 3:
+                    self._status_cache[folder_id] = (
+                        str(entry[0]),
+                        str(entry[1]),
+                        str(entry[2]),
+                    )
         if isinstance(error, str) and error:
+            self._set_connection("offline")
             if error != self._last_status_error:
                 self._last_status_error = error
                 self._notify_error(tr("ui.main.syncthing_unavailable", error=error))
             self._show_status(tr("ui.main.syncthing_unavailable", error=error), error=True)
         else:
             self._last_status_error = None
+            self._set_connection("online")
+        self.refresh_folders(preserve_details=True)
 
     def _statuses_failed(self, message: str) -> None:
         self._status_task = False
+        self._set_connection("offline")
         if message != self._last_status_error:
             self._last_status_error = message
             self._notify_error(message)
         self._show_status(message, error=True)
+
+    def _set_connection(self, state: str) -> None:
+        if state == "online":
+            text = tr("ui.main.connection_online")
+            name = "syncOnline"
+        elif state == "offline":
+            text = tr("ui.main.connection_offline")
+            name = "syncOffline"
+        else:
+            text = tr("ui.main.connection_unknown")
+            name = "syncUnknown"
+        self.connection_label.setText(text)
+        self.connection_label.setObjectName(name)
+        self.connection_label.style().unpolish(self.connection_label)
+        self.connection_label.style().polish(self.connection_label)
 
     # --- прочие окна -----------------------------------------------------------
 
@@ -662,24 +1124,40 @@ class MainWindow(QMainWindow):
         self._ensure_syncmeta()
 
     def open_settings(self) -> None:
-        """Открывает настройки и перечитывает конфигурацию после сохранения."""
-        dialog = SettingsDialog(self._config, self._plugin_list, self._identity, self)
+        """Открывает настройки в отдельном окне и перечитывает конфигурацию."""
+        dialog = SettingsDialog(
+            self._config,
+            self._plugin_list,
+            self._identity,
+            self,
+            client_factory=self._client_factory,
+            config_path=self._config_path,
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            self._config = load_config(self._config_path)
+            config = load_config(self._config_path)
         except SyncMachineError as exc:
             self._task_failed(str(exc))
             return
+        self._apply_config(config)
+
+    def _settings_saved(self, result: object) -> None:
+        if isinstance(result, AppConfig):
+            self._apply_config(result)
+
+    def _apply_config(self, config: AppConfig) -> None:
+        self._config = config
         self._syncmeta_root = (
-            Path(self._config.syncmeta_dir).expanduser()
-            if self._config.syncmeta_dir is not None
-            else None
+            Path(config.syncmeta_dir).expanduser() if config.syncmeta_dir is not None else None
         )
-        self._client = self._client_factory(self._config.syncthing)
+        self._client = self._client_factory(config.syncthing)
         self._service = self._make_service()
+        self._palette = resolve_theme(config.theme)
+        self._apply_theme()
         self.refresh_folders()
         self.refresh_statuses()
+        self._show_status(tr("ui.settings.saved"))
 
     def _make_service(self) -> FolderService:
         return FolderService(
@@ -744,12 +1222,73 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             logger.warning(tr("ui.main.log_open_failed", error=exc))
             return
-        lines = text.splitlines()[-_LOG_TAIL_LINES:]
-        if lines:
-            self.log_view.setPlainText("\n".join(lines))
+        self._raw_log_lines = text.splitlines()[-_LOG_TAIL_LINES:]
+        self._refresh_log_view()
 
     def _append_log(self, text: str) -> None:
-        self.log_view.appendPlainText(text)
+        self._raw_log_lines.append(text)
+        if len(self._raw_log_lines) > _LOG_MAX_LINES:
+            del self._raw_log_lines[: len(self._raw_log_lines) - _LOG_MAX_LINES]
+        if not self._log_paused and self._log_line_matches(text):
+            self.log_view.appendPlainText(text)
+
+    def _refresh_log_view(self) -> None:
+        if self._log_paused:
+            return
+        lines = [line for line in self._raw_log_lines if self._log_line_matches(line)]
+        self.log_view.setPlainText("\n".join(lines))
+
+    def _log_line_matches(self, line: str) -> bool:
+        query = self.log_search_edit.text().strip().casefold()
+        if query and query not in line.casefold():
+            return False
+        level = self.log_level_combo.currentData()
+        if not isinstance(level, str) or level in {"all", "debug"}:
+            return True
+        if level == "info":
+            return " DEBUG " not in line
+        if level == "warning":
+            return any(marker in line for marker in (" WARNING ", " ERROR ", " CRITICAL "))
+        if level == "error":
+            return any(marker in line for marker in (" ERROR ", " CRITICAL "))
+        return True
+
+    def _toggle_log_pause(self) -> None:
+        self._log_paused = not self._log_paused
+        self.log_pause_button.setText(
+            tr("ui.main.log_resume") if self._log_paused else tr("ui.main.log_pause")
+        )
+        if not self._log_paused:
+            self._refresh_log_view()
+
+    def _clear_log(self) -> None:
+        self._raw_log_lines.clear()
+        self.log_view.clear()
+
+    # --- оформление ------------------------------------------------------------
+
+    def _apply_theme(self) -> None:
+        palette = resolve_theme(self._config.theme)
+        self._palette = palette
+        stylesheet = build_stylesheet(
+            palette,
+            self._config.accent,
+            self._config.colorblind,
+        )
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.setStyleSheet(stylesheet)
+
+    def _restore_geometry(self) -> None:
+        value = self._config.window_geometry
+        if not value:
+            return
+        try:
+            data = QByteArray.fromBase64(value.encode("ascii"))
+            if not self.restoreGeometry(data):
+                logger.warning(tr("log.window.geometry_invalid"))
+        except (ValueError, UnicodeEncodeError):
+            logger.warning(tr("log.window.geometry_invalid"))
 
     # --- служебное -------------------------------------------------------------
 
@@ -760,6 +1299,7 @@ class MainWindow(QMainWindow):
         self.refresh_button.setEnabled(enabled)
         self.peers_button.setEnabled(enabled)
         self.settings_button.setEnabled(enabled)
+        self.open_peers_button.setEnabled(enabled)
         self.edit_button.setEnabled(enabled and has_selection)
         self.remove_button.setEnabled(enabled and has_selection)
         self.scan_button.setEnabled(enabled and has_selection)
@@ -777,7 +1317,8 @@ class MainWindow(QMainWindow):
 
     def _show_status(self, message: str, *, error: bool = False) -> None:
         self.status_label.setText(message)
-        self.status_label.setStyleSheet("color: #b00020;" if error else "")
+        color = status_color("error", self._palette, self._config.colorblind) if error else ""
+        self.status_label.setStyleSheet(f"color: {color};" if color else "")
 
     def _notify_error(self, message: str) -> None:
         self.notifications.show_notification(tr("ui.common.error"), message)
@@ -788,10 +1329,21 @@ class MainWindow(QMainWindow):
         self._notify_error(message)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Снимает обработчик журнала и останавливает таймер."""
+        """Сохраняет геометрию и снимает обработчик журнала."""
         self._timer.stop()
         self._detach_log_handler()
+        self._save_window_state()
         super().closeEvent(event)
+
+    def _save_window_state(self) -> None:
+        if self._config_path is None:
+            return
+        try:
+            self._config.window_geometry = self.saveGeometry().toBase64().toStdString()
+            self._config.last_section = self._section
+            save_config(self._config, self._config_path)
+        except SyncMachineError as exc:
+            logger.warning(tr("log.window.save_failed", error=exc))
 
     def _detach_log_handler(self) -> None:
         if self._log_handler is None:

@@ -13,6 +13,8 @@ from core.errors import SyncEngineError
 from core.identity import generate_identity
 from plugins.minecraft.plugin import MinecraftPlugin
 from ui.settings_dialog import SettingsDialog
+from ui.settings_drawer import SettingsDrawer
+from ui.settings_form import SettingsForm
 
 DEVICE_ID = "A" * 56
 
@@ -160,3 +162,119 @@ def test_no_plugins_placeholder(qtbot: QtBot) -> None:
 
     assert dialog.plugin_list.count() == 1
     assert dialog.plugin_list.item(0).text()
+
+
+def make_form(config: AppConfig) -> SettingsForm:
+    """Форма с поддельным Syncthing."""
+    return SettingsForm(
+        config,
+        plugins=[MinecraftPlugin()],
+        identity=generate_identity(),
+        client_factory=lambda _config: FakeClient(),
+    )
+
+
+def test_form_prefills_appearance(qtbot: QtBot) -> None:
+    """Форма показывает тему, акцент и режим для дальтоников."""
+    config = AppConfig(theme="oled", accent="#12ab34", colorblind=True)
+    form = make_form(config)
+    qtbot.addWidget(form)
+
+    assert form.theme_combo.currentData() == "oled"
+    assert form.accent_button.text() == "#12AB34"
+    assert form.colorblind_check.isChecked()
+    assert form.accent_reset_button.isEnabled()
+
+
+def test_form_collects_ui_preferences(qtbot: QtBot) -> None:
+    """Оформление и состояние окна сохраняются формой."""
+    config = AppConfig(window_geometry="AAAA", last_section="log")
+    form = make_form(config)
+    qtbot.addWidget(form)
+    form.theme_combo.setCurrentIndex(form.theme_combo.findData("sand"))
+    form.set_accent("#abcdef")
+    form.colorblind_check.setChecked(True)
+
+    updated = form.collect_config()
+
+    assert updated.theme == "sand"
+    assert updated.accent == "#abcdef"
+    assert updated.colorblind is True
+    assert updated.window_geometry == "AAAA"
+    assert updated.last_section == "log"
+
+
+def test_form_rejects_invalid_accent(qtbot: QtBot) -> None:
+    """Некорректный акцент показывает ошибку и не меняет значение."""
+    form = make_form(AppConfig(accent="#123456"))
+    qtbot.addWidget(form)
+
+    assert form.set_accent("red") is False
+    assert form.collect_config().accent == "#123456"
+    assert "акцент" in form.status_label.text()
+
+
+def test_form_resets_accent(qtbot: QtBot) -> None:
+    """Сброс акцента возвращает значение по умолчанию."""
+    form = make_form(AppConfig(accent="#123456"))
+    qtbot.addWidget(form)
+
+    form.set_accent(None)
+
+    assert form.collect_config().accent is None
+    assert not form.accent_reset_button.isEnabled()
+
+
+def test_drawer_saves_and_emits(qtbot: QtBot, tmp_path: Path) -> None:
+    """Выдвижная панель сохраняет настройки и отдаёт конфигурацию окну."""
+    config_path = tmp_path / "config.json"
+    drawer = SettingsDrawer(
+        AppConfig(),
+        plugins=[MinecraftPlugin()],
+        identity=generate_identity(),
+        client_factory=lambda _config: FakeClient(),
+        config_path=config_path,
+    )
+    qtbot.addWidget(drawer)
+    drawer.form.theme_combo.setCurrentIndex(drawer.form.theme_combo.findData("olive"))
+    drawer.form.set_accent("#abcdef")
+    drawer.form.colorblind_check.setChecked(True)
+
+    with qtbot.waitSignal(drawer.saved, timeout=2000) as blocker:
+        drawer.save()
+
+    saved = blocker.args[0]
+    assert isinstance(saved, AppConfig)
+    assert saved.theme == "olive"
+    assert saved.accent == "#abcdef"
+    assert saved.colorblind is True
+    assert load_config(config_path).theme == "olive"
+
+
+def test_drawer_opens_and_closes(qtbot: QtBot) -> None:
+    """Панель открывается и закрывается без ошибок."""
+    drawer = SettingsDrawer(
+        AppConfig(),
+        client_factory=lambda _config: FakeClient(),
+    )
+    qtbot.addWidget(drawer)
+
+    drawer.open_drawer()
+    assert drawer.is_open
+    qtbot.waitUntil(lambda: drawer.maximumWidth() > 0, timeout=2000)
+
+    drawer.close_drawer()
+    assert not drawer.is_open
+    qtbot.waitUntil(lambda: drawer.isHidden(), timeout=2000)
+
+
+def test_drawer_requests_separate_window(qtbot: QtBot) -> None:
+    """Кнопка «отдельным окном» отправляет сигнал."""
+    drawer = SettingsDrawer(
+        AppConfig(),
+        client_factory=lambda _config: FakeClient(),
+    )
+    qtbot.addWidget(drawer)
+
+    with qtbot.waitSignal(drawer.open_window_requested, timeout=2000):
+        drawer.open_window_button.click()

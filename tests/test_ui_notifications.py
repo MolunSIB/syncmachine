@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
 
 from ui.notifications import NotificationBanner, NotificationStack
@@ -33,6 +34,16 @@ def test_banner_without_actions_hides_buttons(qtbot: QtBot) -> None:
 
     assert not banner.accept_button.isVisible()
     assert not banner.reject_button.isVisible()
+
+
+def test_banner_copies_error(qtbot: QtBot) -> None:
+    """Кнопка копирования кладёт заголовок и текст в буфер обмена."""
+    banner = NotificationBanner("Ошибка", "Нет связи")
+    qtbot.addWidget(banner)
+
+    banner.copy_button.click()
+
+    assert QApplication.clipboard().text() == "Ошибка\nНет связи"
 
 
 def test_stack_adds_and_removes(qtbot: QtBot) -> None:

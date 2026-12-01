@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from PySide6.QtWidgets import QApplication
 
 from core import i18n
 
@@ -20,6 +21,15 @@ def reset_locale() -> Iterator[None]:
     i18n.reset()
     yield
     i18n.reset()
+
+
+@pytest.fixture(autouse=True)
+def reset_stylesheet() -> Iterator[None]:
+    """Не даёт глобальной теме одного окна протечь в следующий тест."""
+    yield
+    app = QApplication.instance()
+    if app is not None:
+        app.setStyleSheet("")
 
 
 @pytest.fixture
