@@ -14,7 +14,7 @@ from typing import Protocol
 
 from core import paths
 from core.config import FolderConfig
-from core.errors import SyncMetaError, TrustError
+from core.errors import SyncMachineError, SyncMetaError, TrustError
 from core.i18n import tr
 from core.identity import Identity
 from core.peer_store import Peer, PeerStatus, PeerStore
@@ -22,8 +22,10 @@ from core.plugin_base import FolderPlugin
 from core.sync_engine import FolderStatus, FolderType
 from core.sync_meta import (
     SYNCMETA_FOLDER_ID,
+    FolderMeta,
     build_folder_meta,
     folder_meta_path,
+    load_folder_meta,
     save_folder_meta,
 )
 
@@ -86,25 +88,56 @@ class FolderService:
 
     def apply_folder(self, folder: FolderConfig) -> None:
         """Регистрирует пиров, создаёт папку в Syncthing и пишет метаданные."""
-        folder.validate()
-        peers = self._require_trusted(folder.peers)
-        device_ids: list[str] = []
-        for peer in peers:
-            device_id = self._device_id(peer)
-            self._syncthing.ensure_device(device_id, peer.hostname)
-            device_ids.append(device_id)
-
-        self._syncthing.ensure_folder(
-            folder.folder_id,
-            folder.label,
-            folder.path,
-            FolderType.SEND_RECEIVE,
-            tuple(device_ids),
-        )
+        self._apply_to_syncthing(folder)
         meta = build_folder_meta(folder, self._identity.login, self._plugins)
         save_folder_meta(self._syncmeta_root, meta)
         self.ensure_syncmeta()
         logger.info(tr("log.folder.saved", folder_id=folder.folder_id))
+
+    def reconcile(self, folders: Sequence[FolderConfig]) -> None:
+        """Приводит Syncthing и ``_syncmeta`` в соответствие с конфигурацией.
+
+        Ошибка одной папки не мешает остальным: все причины собираются в одно
+        исключение, чтобы интерфейс показал их разом.
+        """
+        if not folders and not self._trusted_peers():
+            return
+
+        failures: list[str] = []
+        for folder in folders:
+            try:
+                self.reconcile_folder(folder)
+            except SyncMachineError as exc:
+                failures.append(
+                    tr("error.folder.reconcile_item", folder_id=folder.folder_id, error=exc)
+                )
+                logger.warning(
+                    tr("log.folder.reconcile_failed", folder_id=folder.folder_id, error=exc)
+                )
+
+        try:
+            self.ensure_syncmeta()
+        except SyncMachineError as exc:
+            failures.append(str(exc))
+
+        if failures:
+            raise SyncMachineError(
+                tr(
+                    "error.folder.reconcile_failed",
+                    count=len(failures),
+                    details="; ".join(failures),
+                )
+            )
+        logger.info(tr("log.folder.reconciled", count=len(folders)))
+
+    def reconcile_folder(self, folder: FolderConfig) -> None:
+        """Создаёт папку в Syncthing и обновляет метаданные только при отличии."""
+        self._apply_to_syncthing(folder)
+        meta = build_folder_meta(folder, self._identity.login, self._plugins)
+        if self._meta_matches(folder.folder_id, meta):
+            return
+        save_folder_meta(self._syncmeta_root, meta)
+        logger.info(tr("log.folder.meta_published", folder_id=folder.folder_id))
 
     def remove_folder(self, folder_id: str) -> None:
         """Удаляет папку из Syncthing и стирает её метаданные."""
@@ -133,6 +166,31 @@ class FolderService:
             FolderType.SEND_RECEIVE,
             tuple(device_ids),
         )
+
+    def _apply_to_syncthing(self, folder: FolderConfig) -> None:
+        folder.validate()
+        peers = self._require_trusted(folder.peers)
+        device_ids: list[str] = []
+        for peer in peers:
+            device_id = self._device_id(peer)
+            self._syncthing.ensure_device(device_id, peer.hostname)
+            device_ids.append(device_id)
+
+        self._syncthing.ensure_folder(
+            folder.folder_id,
+            folder.label,
+            folder.path,
+            FolderType.SEND_RECEIVE,
+            tuple(device_ids),
+        )
+
+    def _meta_matches(self, folder_id: str, meta: FolderMeta) -> bool:
+        try:
+            existing = load_folder_meta(self._syncmeta_root, self._identity.login, folder_id)
+        except SyncMetaError as exc:
+            logger.warning(tr("log.folder.meta_corrupt", folder_id=folder_id, error=exc))
+            return False
+        return existing is not None and existing.plugins == meta.plugins
 
     def _trusted_peers(self) -> tuple[Peer, ...]:
         return tuple(peer for peer in self._peer_store.peers() if peer.status is PeerStatus.TRUSTED)

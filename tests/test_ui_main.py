@@ -17,6 +17,7 @@ from core.config import AppConfig, FolderConfig, SyncthingConfig, load_config, s
 from core.identity import Identity, generate_identity
 from core.peer_store import Peer, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
+from core.plugin_registry import PluginFailure
 from core.sync_engine import FolderStatus, FolderType
 from ui.main_window import MainWindow
 
@@ -584,3 +585,33 @@ def test_placeholder_items_are_not_selectable(
 
     assert item.text() == "Выберите папку в списке."
     assert not item.flags() & Qt.ItemFlag.ItemIsEnabled
+
+
+def test_reconcile_startup_applies_config(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Стартовое согласование создаёт папку и _syncmeta."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+
+    env.window.reconcile_startup()
+
+    qtbot.waitUntil(lambda: not env.window._busy, timeout=5000)  # type: ignore[attr-defined]
+    assert FOLDER_ID in env.client.folders
+    assert "_syncmeta" in env.client.folders
+    assert env.window.status_label.text() == "Настройки применены к Syncthing."
+
+
+def test_plugin_failures_are_reported(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Ошибки плагинов показываются уведомлениями."""
+    env = make_env(qtbot, tmp_path)
+
+    env.window.report_plugin_failures([PluginFailure("broken", "не загрузился")])
+
+    assert env.window.notifications.count() == 1
+    assert "broken" in env.window.notifications._banners[0].title_label.text()

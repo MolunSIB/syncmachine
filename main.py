@@ -1,21 +1,142 @@
-"""Точка входа приложения SyncMachine.
+"""Точка входа SyncMachine.
 
-Реальная инициализация (логирование, конфиг, реестр плагинов, главное окно)
-появится на шаге 14. Сейчас модуль только подтверждает, что каркас собран.
+Модуль собирает слои приложения — логирование, конфигурацию, идентичность,
+хранилище пиров, плагины и главное окно — и запускает цикл событий Qt.
+Согласование конфигурации с Syncthing выполняется после показа окна, чтобы
+интерфейс не ждал недоступный Syncthing.
 """
 
 from __future__ import annotations
 
+import logging
+import os
 import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
-from core import __version__
-from core.i18n import tr
+from PySide6.QtWidgets import QApplication
+
+from core import paths
+from core.config import AppConfig, SyncthingConfig, load_or_create_config
+from core.errors import SyncMachineError
+from core.folder_service import SyncthingApi
+from core.i18n import (
+    DEFAULT_LOCALE,
+    LOCALE_ENV_VAR,
+    available_locales,
+    get_locale,
+    set_locale,
+    tr,
+)
+from core.identity import Identity, load_or_create
+from core.logging_setup import setup_logging
+from core.peer_store import PeerStore
+from core.plugin_base import FolderPlugin
+from core.plugin_registry import PluginFailure, PluginRegistry
+from core.sync_engine import SyncthingClient
+from ui.main_window import MainWindow
+from ui.notifications import show_error
+
+logger = logging.getLogger(__name__)
+
+ClientFactory = Callable[[SyncthingConfig], SyncthingApi]
 
 
-def main() -> int:
-    """Печатает версию каркаса и завершается успешно."""
-    print(f"SyncMachine {__version__} — {tr('app.stub_ready')}")
-    return 0
+@dataclass(frozen=True)
+class AppContext:
+    """Собранные слои приложения."""
+
+    config: AppConfig
+    identity: Identity
+    peer_store: PeerStore
+    plugins: tuple[FolderPlugin, ...]
+    plugin_failures: tuple[PluginFailure, ...]
+    window: MainWindow
+
+
+def _apply_locale(config: AppConfig) -> str:
+    """Выбирает язык: переменная окружения важнее конфигурации."""
+    locales = available_locales()
+    if not locales:
+        # get_locale() сформирует понятную ошибку об отсутствии каталогов.
+        return get_locale()
+
+    fallback = DEFAULT_LOCALE if DEFAULT_LOCALE in locales else locales[0]
+    requested = os.environ.get(LOCALE_ENV_VAR, "").strip().lower()
+    if not requested and config.locale:
+        requested = config.locale.strip().lower()
+    if not requested:
+        return set_locale(fallback)
+    if requested not in locales:
+        logger.warning(tr("log.locale.unknown", locale=requested, fallback=fallback))
+        return set_locale(fallback)
+    return set_locale(requested)
+
+
+def build_app(
+    app: QApplication,
+    *,
+    plugins_dir: Path | None = None,
+    client_factory: ClientFactory = SyncthingClient,
+) -> AppContext:
+    """Собирает слои приложения и возвращает готовый контекст."""
+    paths.ensure_app_home()
+    setup_logging()
+    app.setApplicationName(paths.APP_NAME)
+    app.setApplicationDisplayName(paths.APP_NAME)
+
+    config = load_or_create_config()
+    _apply_locale(config)
+    identity = load_or_create()
+
+    peer_store = PeerStore()
+    peer_store.load()
+
+    registry = PluginRegistry(plugins_dir)
+    registry.discover()
+
+    window = MainWindow(
+        config,
+        peer_store,
+        registry.plugins,
+        identity,
+        client_factory=client_factory,
+        config_path=paths.config_path(),
+        syncmeta_root=Path(config.syncmeta_dir).expanduser() if config.syncmeta_dir else None,
+    )
+    window.report_plugin_failures(registry.failures)
+    return AppContext(
+        config=config,
+        identity=identity,
+        peer_store=peer_store,
+        plugins=registry.plugins,
+        plugin_failures=registry.failures,
+        window=window,
+    )
+
+
+def run(app: QApplication) -> int:
+    """Показывает главное окно, согласует конфигурацию и запускает цикл событий."""
+    try:
+        context = build_app(app)
+    except SyncMachineError as exc:
+        show_error(None, str(exc))
+        return 1
+    except Exception as exc:
+        logger.exception("Приложение не запустилось")
+        show_error(None, tr("ui.error.unexpected", error=exc))
+        return 1
+
+    context.window.show()
+    context.window.reconcile_startup()
+    return app.exec()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Создаёт ``QApplication`` и запускает приложение."""
+    app = QApplication(list(argv) if argv is not None else sys.argv)
+    return run(app)
 
 
 if __name__ == "__main__":

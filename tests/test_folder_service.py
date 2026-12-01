@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from core.config import FolderConfig
-from core.errors import ConfigError, SyncEngineError, TrustError
+from core.errors import ConfigError, SyncEngineError, SyncMachineError, TrustError
 from core.folder_service import FolderService
 from core.identity import generate_identity
 from core.peer_store import Peer, PeerStore
@@ -89,12 +89,13 @@ def make_peer(
 def make_folder(
     tmp_path: Path,
     *,
+    folder_id: str = FOLDER_ID,
     peers: tuple[str, ...] = (),
     plugins: tuple[str, ...] = (),
     plugin_settings: dict[str, dict[str, object]] | None = None,
 ) -> FolderConfig:
     return FolderConfig(
-        folder_id=FOLDER_ID,
+        folder_id=folder_id,
         label="Мир",
         path=str(tmp_path / "world"),
         peers=peers,
@@ -290,3 +291,116 @@ def test_ensure_syncmeta_skips_peer_without_device(tmp_path: Path) -> None:
     _, _, _, devices = client.folders[SYNCMETA_FOLDER_ID]
     assert devices == (DEVICE_A,)
     assert client.devices == {DEVICE_A: "PC-A"}
+
+
+def _reconcile_service(
+    tmp_path: Path,
+) -> tuple[FolderService, PeerStore, FakeSyncthing, Peer]:
+    store = PeerStore(tmp_path / "peer_store.json")
+    trusted = make_peer(store, "PC-A", DEVICE_A)
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client, plugins=(MinecraftPlugin(),))
+    return service, store, client, trusted
+
+
+def _minecraft_folder(tmp_path: Path, peer: Peer, *, folder_id: str = FOLDER_ID) -> FolderConfig:
+    return make_folder(
+        tmp_path,
+        folder_id=folder_id,
+        peers=(peer.login,),
+        plugins=("minecraft",),
+        plugin_settings={"minecraft": dict(MINECRAFT_SETTINGS)},
+    )
+
+
+def test_reconcile_writes_missing_meta(tmp_path: Path) -> None:
+    """Согласование создаёт папку, _syncmeta и недостающие метаданные."""
+    service, _, client, peer = _reconcile_service(tmp_path)
+    folder = _minecraft_folder(tmp_path, peer)
+
+    service.reconcile([folder])
+
+    assert FOLDER_ID in client.folders
+    assert SYNCMETA_FOLDER_ID in client.folders
+    meta = load_folder_meta(service.syncmeta_root, service._identity.login, FOLDER_ID)
+    assert meta is not None
+    assert meta.plugins["minecraft"]["role"] == "host"
+
+
+def test_reconcile_skips_unchanged_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Повторное согласование не перезаписывает совпадающие метаданные."""
+    service, _, _, peer = _reconcile_service(tmp_path)
+    folder = _minecraft_folder(tmp_path, peer)
+    service.reconcile([folder])
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "core.folder_service.save_folder_meta",
+        lambda _root, meta: calls.append(meta.folder_id),
+    )
+
+    service.reconcile([folder])
+
+    assert calls == []
+
+
+def test_reconcile_replaces_corrupt_meta(tmp_path: Path) -> None:
+    """Повреждённый файл метаданных перезаписывается без падения."""
+    service, _, _, peer = _reconcile_service(tmp_path)
+    folder = _minecraft_folder(tmp_path, peer)
+    meta_path = folder_meta_path(service.syncmeta_root, service._identity.login, FOLDER_ID)
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_text("{ это не json", encoding="utf-8")
+
+    service.reconcile([folder])
+
+    meta = load_folder_meta(service.syncmeta_root, service._identity.login, FOLDER_ID)
+    assert meta is not None
+    assert meta.folder_id == FOLDER_ID
+
+
+def test_reconcile_continues_after_folder_error(tmp_path: Path) -> None:
+    """Ошибка одной папки не мешает согласовать остальные."""
+    service, _, client, peer = _reconcile_service(tmp_path)
+    bad = make_folder(
+        tmp_path,
+        folder_id="2" * 32,
+        peers=("0" * 16,),
+        plugins=("minecraft",),
+        plugin_settings={"minecraft": dict(MINECRAFT_SETTINGS)},
+    )
+    good = _minecraft_folder(tmp_path, peer, folder_id="3" * 32)
+
+    with pytest.raises(SyncMachineError, match="1"):
+        service.reconcile([bad, good])
+
+    assert "2" * 32 not in client.folders
+    assert "3" * 32 in client.folders
+    assert load_folder_meta(service.syncmeta_root, service._identity.login, "3" * 32) is not None
+
+
+def test_reconcile_aggregates_folder_errors(tmp_path: Path) -> None:
+    """Все причины попадают в одно сообщение с количеством папок."""
+    service, _, client, _ = _reconcile_service(tmp_path)
+    first = make_folder(tmp_path, folder_id="4" * 32, peers=("0" * 16,))
+    second = make_folder(tmp_path, folder_id="5" * 32, peers=("0" * 16,))
+
+    with pytest.raises(SyncMachineError, match="2"):
+        service.reconcile([first, second])
+
+    assert first.folder_id not in client.folders
+    assert second.folder_id not in client.folders
+
+
+def test_reconcile_without_folders_and_peers_is_noop(tmp_path: Path) -> None:
+    """Пустая конфигурация не трогает Syncthing."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client)
+
+    service.reconcile([])
+
+    assert client.folders == {}

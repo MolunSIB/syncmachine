@@ -40,6 +40,7 @@ from core.identity import Identity
 from core.logging_setup import LOG_DATE_FORMAT, LOG_FORMAT
 from core.peer_store import PeerStore
 from core.plugin_base import Action, FolderPlugin, PluginContext
+from core.plugin_registry import PluginFailure
 from core.sync_engine import SyncState, SyncthingClient
 from ui.async_task import TaskRunner
 from ui.folder_dialog import FolderDialog
@@ -670,6 +671,11 @@ class MainWindow(QMainWindow):
         except SyncMachineError as exc:
             self._task_failed(str(exc))
             return
+        self._syncmeta_root = (
+            Path(self._config.syncmeta_dir).expanduser()
+            if self._config.syncmeta_dir is not None
+            else None
+        )
         self._client = self._client_factory(self._config.syncthing)
         self._service = self._make_service()
         self.refresh_folders()
@@ -690,6 +696,33 @@ class MainWindow(QMainWindow):
             on_success=lambda _result: self.refresh_statuses(),
             on_error=self._task_failed,
         )
+
+    def reconcile_startup(self) -> None:
+        """Приводит Syncthing и ``_syncmeta`` в соответствие с конфигурацией."""
+        folders = tuple(self._config.folders)
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._service.reconcile(folders),
+            on_success=self._reconcile_done,
+            on_error=self._reconcile_failed,
+        )
+
+    def _reconcile_done(self, _result: object) -> None:
+        self._set_busy(False)
+        self._show_status(tr("ui.main.reconciled"))
+        self.refresh_statuses()
+
+    def _reconcile_failed(self, message: str) -> None:
+        self._task_failed(message)
+        self.refresh_statuses()
+
+    def report_plugin_failures(self, failures: Sequence[PluginFailure]) -> None:
+        """Показывает ошибки загрузки плагинов, не останавливая приложение."""
+        for failure in failures:
+            self.notifications.show_notification(
+                tr("ui.main.plugin_failed", source=failure.source),
+                failure.message,
+            )
 
     # --- журнал ----------------------------------------------------------------
 

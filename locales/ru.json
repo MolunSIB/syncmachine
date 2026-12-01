@@ -1,8 +1,6 @@
 {
   "locale": "ru",
   "messages": {
-    "app.stub_ready": "каркас готов (шаг 1)",
-
     "context.global_settings": "глобальных настройках",
     "context.folder": "папке «{label}»",
     "context.folder_generic": "папке",
@@ -138,6 +136,11 @@
     "log.sync.folder_updated": "Папка {folder_id} обновлена в Syncthing",
     "log.folder.saved": "Папка {folder_id} сохранена и опубликована",
     "log.folder.removed": "Папка {folder_id} удалена",
+    "log.folder.reconciled": "Согласовано папок: {count}",
+    "log.folder.reconcile_failed": "Папка {folder_id} не согласована: {error}",
+    "log.folder.meta_published": "Метаданные папки {folder_id} обновлены",
+    "log.folder.meta_corrupt": "Метаданные папки {folder_id} повреждены, будут перезаписаны: {error}",
+    "log.locale.unknown": "Неизвестный язык {locale}, используется {fallback}",
 
     "error.plugin.field_key_invalid": "Некорректный ключ поля плагина: {key}.",
     "error.plugin.field_title_empty": "У поля «{key}» пустое название.",
@@ -221,6 +224,8 @@
     "error.folder.peer_not_trusted": "Пир {login} не доверен.",
     "error.folder.peer_no_device": "У пира {login} нет device ID Syncthing.",
     "error.folder.meta_remove_failed": "Не удалось удалить метаданные {path}: {error}",
+    "error.folder.reconcile_item": "Папка {folder_id}: {error}",
+    "error.folder.reconcile_failed": "Не удалось согласовать папки ({count}): {details}",
 
     "plugin.minecraft.field.role.title": "Роль",
     "plugin.minecraft.field.role.hint": "host запускает сервер, receiver только принимает мир.",
@@ -329,6 +334,8 @@
     "ui.main.scan_failed": "Не удалось пересканировать: {error}",
     "ui.main.status_tooltip": "Осталось: {need} из {total} байт",
     "ui.main.results": "Результаты",
+    "ui.main.reconciled": "Настройки применены к Syncthing.",
+    "ui.main.plugin_failed": "Плагин {source} не загружен",
 
     "ui.status.up_to_date": "Синхронизировано",
     "ui.status.syncing": "Синхронизация…",
