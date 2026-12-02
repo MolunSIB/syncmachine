@@ -309,6 +309,21 @@ def test_missing_ui_preferences_use_defaults(tmp_path: Path) -> None:
     assert loaded.accent is None
     assert loaded.colorblind is False
     assert loaded.last_section == DEFAULT_SECTION
+    assert loaded.allow_unsigned_plugins is False
+
+
+def test_allow_unsigned_plugins_roundtrip(tmp_path: Path) -> None:
+    """Разрешение неподписанных плагинов сохраняется в конфигурации."""
+    config = AppConfig(allow_unsigned_plugins=True)
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+
+    assert loaded.allow_unsigned_plugins is True
+
+
+def test_allow_unsigned_plugins_must_be_bool() -> None:
+    """Флаг неподписанных плагинов не принимает строки и числа."""
+    with pytest.raises(ConfigError, match="логическим"):
+        AppConfig(allow_unsigned_plugins="yes").validate()  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("theme", ["", "Dark!", "тема", 5, None])
@@ -352,6 +367,7 @@ def test_invalid_section_rejected(section: str) -> None:
         ("colorblind", "yes"),
         ("window_geometry", 5),
         ("last_section", 5),
+        ("allow_unsigned_plugins", "yes"),
     ],
 )
 def test_ui_preferences_types_checked_on_load(

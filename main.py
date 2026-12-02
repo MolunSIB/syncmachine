@@ -103,6 +103,7 @@ def build_app(
         registry.plugins,
         identity,
         client_factory=client_factory,
+        plugin_registry=registry,
         config_path=paths.config_path(),
         syncmeta_root=Path(config.syncmeta_dir).expanduser() if config.syncmeta_dir else None,
     )

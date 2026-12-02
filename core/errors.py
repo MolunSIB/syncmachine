@@ -51,3 +51,11 @@ class SyncMetaError(SyncMachineError):
 
 class InviteError(SyncMachineError):
     """Код приглашения пуст, повреждён или содержит чужие данные."""
+
+
+class PluginPackageError(SyncMachineError):
+    """Пакет плагина не прошёл проверку безопасности или манифеста."""
+
+
+class PluginTrustError(SyncMachineError):
+    """Хранилище доверия издателей плагинов повреждено или недоступно."""

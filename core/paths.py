@@ -71,6 +71,11 @@ def audit_log_path() -> Path:
     return logs_dir() / "audit.log"
 
 
+def plugin_trust_path() -> Path:
+    """Путь к хранилищу доверия издателей плагинов."""
+    return app_home() / "plugin_trust.json"
+
+
 def syncmeta_dir() -> Path:
     """Путь к служебной папке метаданных, которую синхронизирует Syncthing."""
     return app_home() / "_syncmeta"

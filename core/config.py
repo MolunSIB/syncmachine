@@ -164,6 +164,7 @@ class AppConfig:
     colorblind: bool = False
     window_geometry: str | None = None
     last_section: str = DEFAULT_SECTION
+    allow_unsigned_plugins: bool = False
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     folders: list[FolderConfig] = field(default_factory=list)
     version: int = CONFIG_VERSION
@@ -201,6 +202,8 @@ class AppConfig:
             self.last_section
         ):
             raise ConfigError(tr("error.config.section_invalid", section=self.last_section))
+        if not isinstance(self.allow_unsigned_plugins, bool):
+            raise ConfigError(tr("error.config.unsigned_not_bool"))
         _validate_plugin_settings(
             self.plugin_settings,
             tr("context.global_settings"),
@@ -249,6 +252,7 @@ class AppConfig:
             "colorblind": self.colorblind,
             "window_geometry": self.window_geometry,
             "last_section": self.last_section,
+            "allow_unsigned_plugins": self.allow_unsigned_plugins,
             "plugin_settings": self.plugin_settings,
             "folders": [folder.to_dict() for folder in self.folders],
         }
@@ -298,6 +302,10 @@ class AppConfig:
         if not isinstance(last_section, str):
             raise ConfigError(tr("error.config.section_not_string"))
 
+        allow_unsigned_plugins = data.get("allow_unsigned_plugins", False)
+        if not isinstance(allow_unsigned_plugins, bool):
+            raise ConfigError(tr("error.config.unsigned_not_bool"))
+
         raw_folders = data.get("folders", [])
         if not isinstance(raw_folders, list):
             raise ConfigError(tr("error.config.folders_not_list"))
@@ -311,6 +319,7 @@ class AppConfig:
             colorblind=colorblind,
             window_geometry=window_geometry,
             last_section=last_section,
+            allow_unsigned_plugins=allow_unsigned_plugins,
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             folders=[FolderConfig.from_dict(item) for item in raw_folders],
             version=version,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -232,3 +233,151 @@ def test_plugins_dir_bundled_when_frozen_without_external(
     monkeypatch.setattr(sys, "executable", str(tmp_path / "SyncMachine.exe"))
 
     assert default_plugins_dir() == bundled_plugins_dir()
+
+
+def write_manifest(
+    package: Path,
+    *,
+    plugin_id: str = "demo",
+    title: str = "Демо",
+    version: str = "1.0.0",
+) -> None:
+    """Пишет plugin.json рядом с plugin.py."""
+    (package / "plugin.json").write_text(
+        json.dumps(
+            {
+                "plugin_id": plugin_id,
+                "title": title,
+                "version": version,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_source_dir_and_load_from_directory(tmp_path: Path) -> None:
+    """Плагин можно загрузить из произвольного каталога."""
+    external = make_plugin(tmp_path / "external", "demo", GOOD_SOURCE, 'TITLE = "Демо"\n')
+    write_manifest(external)
+    registry = PluginRegistry(tmp_path / "plugins")
+
+    plugin = registry.load_from_directory(external)
+
+    assert plugin.plugin_id == "demo"
+    assert registry.get("demo") is plugin
+    assert registry.source_dir("demo") == external.resolve()
+    assert registry.failures == ()
+
+
+def test_load_from_directory_without_entry(tmp_path: Path) -> None:
+    """Каталог без plugin.py не загружается."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    registry = PluginRegistry(tmp_path / "plugins")
+
+    with pytest.raises(PluginError):
+        registry.load_from_directory(empty)
+
+
+def test_disable_and_enable_moves_directory(tmp_path: Path) -> None:
+    """Отключение переносит каталог в _disabled и возвращает обратно."""
+    package = make_plugin(tmp_path, "demo", GOOD_SOURCE, 'TITLE = "Демо"\n')
+    write_manifest(package, title="Демо", version="2.1.0")
+    registry = PluginRegistry(tmp_path)
+    registry.discover()
+
+    registry.set_enabled("demo", False)
+
+    assert registry.get("demo") is None
+    assert not package.exists()
+    disabled = registry.disabled_plugins()
+    assert len(disabled) == 1
+    assert disabled[0].plugin_id == "demo"
+    assert disabled[0].title == "Демо"
+    assert disabled[0].version == "2.1.0"
+    assert disabled[0].path == registry.disabled_dir / "demo"
+
+    registry.set_enabled("demo", True)
+
+    assert registry.require("demo").title == "Демо"
+    assert registry.disabled_plugins() == ()
+    assert (tmp_path / "demo" / "plugin.py").is_file()
+
+
+def test_set_enabled_unknown_plugin(tmp_path: Path) -> None:
+    """Неизвестный плагин нельзя включить или выключить."""
+    registry = PluginRegistry(tmp_path)
+    registry.discover()
+
+    with pytest.raises(PluginError):
+        registry.set_enabled("missing", False)
+    with pytest.raises(PluginError):
+        registry.set_enabled("missing", True)
+
+
+def test_remove_plugin_deletes_directory(tmp_path: Path) -> None:
+    """Удаление установленного плагина стирает его каталог."""
+    package = make_plugin(tmp_path, "demo", GOOD_SOURCE, 'TITLE = "Демо"\n')
+    write_manifest(package)
+    registry = PluginRegistry(tmp_path)
+    registry.discover()
+
+    registry.remove("demo")
+
+    assert not package.exists()
+    assert registry.plugins == ()
+    assert registry.get("demo") is None
+
+
+def test_remove_disabled_plugin(tmp_path: Path) -> None:
+    """Удаление отключённого плагина стирает каталог в _disabled."""
+    package = make_plugin(tmp_path, "demo", GOOD_SOURCE, 'TITLE = "Демо"\n')
+    write_manifest(package)
+    registry = PluginRegistry(tmp_path)
+    registry.discover()
+    registry.set_enabled("demo", False)
+
+    registry.remove_disabled("demo")
+
+    assert registry.disabled_plugins() == ()
+    assert not (registry.disabled_dir / "demo").exists()
+
+
+def test_remove_unknown_plugin(tmp_path: Path) -> None:
+    """Удаление неизвестного плагина даёт ошибку."""
+    registry = PluginRegistry(tmp_path)
+    registry.discover()
+
+    with pytest.raises(PluginError):
+        registry.remove("missing")
+    with pytest.raises(PluginError):
+        registry.remove_disabled("missing")
+
+
+def test_reload_picks_up_new_plugin(tmp_path: Path) -> None:
+    """reload() перечитывает каталог после установки нового плагина."""
+    registry = PluginRegistry(tmp_path)
+    registry.discover()
+    assert registry.plugins == ()
+
+    make_plugin(tmp_path, "demo", GOOD_SOURCE, 'TITLE = "Демо"\n')
+    registry.reload()
+
+    assert [plugin.plugin_id for plugin in registry.plugins] == ["demo"]
+
+
+def test_disabled_plugin_without_manifest_uses_dir_name(tmp_path: Path) -> None:
+    """Без plugin.json отключённый плагин показывается по имени каталога."""
+    package = make_plugin(tmp_path, "demo", GOOD_SOURCE, 'TITLE = "Демо"\n')
+    registry = PluginRegistry(tmp_path)
+    registry.discover()
+    registry.set_enabled("demo", False)
+
+    disabled = registry.disabled_plugins()
+
+    assert len(disabled) == 1
+    assert disabled[0].plugin_id == "demo"
+    assert disabled[0].title == "demo"
+    assert disabled[0].version == ""
+    assert package.exists() is False

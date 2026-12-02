@@ -68,6 +68,7 @@ class SettingsDialog(QDialog):
         self.accent_button = self.form.accent_button
         self.accent_reset_button = self.form.accent_reset_button
         self.colorblind_check = self.form.colorblind_check
+        self.unsigned_check = self.form.unsigned_check
         self.login_edit = self.form.login_edit
         self.public_key_edit = self.form.public_key_edit
         self.status_label = self.form.status_label

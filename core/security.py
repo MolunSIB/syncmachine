@@ -84,7 +84,7 @@ def verify_bytes(payload: bytes, signature: str, public_key: Ed25519PublicKey) -
     """Проверяет подпись; любая ошибка формата считается неверной подписью."""
     try:
         raw_signature = base64.urlsafe_b64decode(signature.encode("ascii"))
-    except ValueError:
+    except (ValueError, UnicodeEncodeError):
         return False
     try:
         public_key.verify(raw_signature, payload)

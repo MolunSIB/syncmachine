@@ -14,12 +14,21 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QObject, QPoint, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -34,6 +43,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -48,7 +58,22 @@ from core.identity import Identity
 from core.logging_setup import LOG_DATE_FORMAT, LOG_FORMAT
 from core.peer_store import PeerStore
 from core.plugin_base import Action, FolderPlugin, PluginContext
-from core.plugin_registry import PluginFailure
+from core.plugin_package import (
+    PackageInspection,
+    QuarantinedPackage,
+    activate_package,
+    discard_package,
+    inspect_plugin_zip,
+    install_plugin_zip,
+    list_quarantined,
+)
+from core.plugin_registry import (
+    DisabledPlugin,
+    PluginFailure,
+    PluginRegistry,
+    default_plugins_dir,
+)
+from core.plugin_trust import PublisherTrustStore
 from core.sync_engine import SyncState, SyncthingClient
 from ui.async_task import TaskRunner
 from ui.folder_dialog import FolderDialog
@@ -111,6 +136,43 @@ class QtLogHandler(logging.Handler):
             return
 
 
+class _PluginDropPage(QWidget):
+    """Страница плагинов, принимающая zip-архивы перетаскиванием."""
+
+    files_dropped = Signal(list)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        """Принимает только локальные zip-файлы."""
+        if _zip_paths(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        """Передаёт архивы главному окну."""
+        paths = _zip_paths(event)
+        if not paths:
+            return
+        event.acceptProposedAction()
+        self.files_dropped.emit(paths)
+
+
+def _zip_paths(event: QDragEnterEvent | QDropEvent) -> list[str]:
+    mime = event.mimeData()
+    if mime is None or not mime.hasUrls():
+        return []
+    result: list[str] = []
+    for url in mime.urls():
+        if not url.isLocalFile():
+            continue
+        path = url.toLocalFile()
+        if path.lower().endswith(".zip"):
+            result.append(path)
+    return result
+
+
 class MainWindow(QMainWindow):
     """Список папок, их состояние, проверки, действия и журнал."""
 
@@ -123,6 +185,8 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
         *,
         client_factory: ClientFactory = SyncthingClient,
+        plugin_registry: PluginRegistry | None = None,
+        plugin_trust_store: PublisherTrustStore | None = None,
         config_path: Path | None = None,
         syncmeta_root: Path | None = None,
         refresh_interval_ms: int = 15_000,
@@ -130,8 +194,17 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self._config = config
         self._peer_store = peer_store
-        self._plugin_list = list(plugins)
+        self._registry = plugin_registry
+        self._trust_store = plugin_trust_store or PublisherTrustStore()
+        self._plugin_list = (
+            list(plugin_registry.plugins) if plugin_registry is not None else list(plugins)
+        )
         self._plugins = {plugin.plugin_id: plugin for plugin in self._plugin_list}
+        self._plugin_failures = (
+            list(plugin_registry.failures) if plugin_registry is not None else []
+        )
+        self._disabled_plugins: list[DisabledPlugin] = []
+        self._quarantine_packages: list[QuarantinedPackage] = []
         self._identity = identity
         self._config_path = config_path
         self._syncmeta_root = syncmeta_root
@@ -417,22 +490,137 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_plugins_page(self) -> QWidget:
-        page = QWidget(self)
+        page = _PluginDropPage(self)
+        page.files_dropped.connect(self.install_plugin_files)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
+
+        header = QHBoxLayout()
         title = QLabel(tr("ui.main.plugins"), page)
         title.setObjectName("pageTitle")
+        self.plugins_installed_chip = QLabel("", page)
+        self.plugins_installed_chip.setObjectName("chip")
+        self.plugins_disabled_chip = QLabel("", page)
+        self.plugins_disabled_chip.setObjectName("chip")
+        self.plugins_quarantine_chip = QLabel("", page)
+        self.plugins_quarantine_chip.setObjectName("chip")
+        self.plugins_failed_chip = QLabel("", page)
+        self.plugins_failed_chip.setObjectName("chip")
+        self.plugins_count_label = self.plugins_installed_chip
+        header.addWidget(title)
+        header.addSpacing(12)
+        header.addWidget(self.plugins_installed_chip)
+        header.addWidget(self.plugins_disabled_chip)
+        header.addWidget(self.plugins_quarantine_chip)
+        header.addWidget(self.plugins_failed_chip)
+        header.addStretch(1)
+        layout.addLayout(header)
+
         hint = QLabel(tr("ui.main.plugins_hint"), page)
         hint.setObjectName("hint")
         hint.setWordWrap(True)
-        self.plugins_count_label = QLabel("", page)
-        self.plugins_count_label.setObjectName("chip")
-        self.plugin_view = QListWidget(page)
-        layout.addWidget(title)
         layout.addWidget(hint)
-        layout.addWidget(self.plugins_count_label)
-        layout.addWidget(self.plugin_view, 1)
+
+        toolbar = QHBoxLayout()
+        self.install_plugin_button = QPushButton(tr("ui.main.plugins_install"), page)
+        self.install_plugin_button.setObjectName("primary")
+        self.install_plugin_button.clicked.connect(self.choose_plugin_zip)
+        self.reload_plugins_button = QPushButton(tr("ui.main.plugins_reload"), page)
+        self.reload_plugins_button.clicked.connect(self.reload_plugins)
+        self.open_plugins_folder_button = QPushButton(tr("ui.main.plugins_open_dir"), page)
+        self.open_plugins_folder_button.clicked.connect(self.open_plugins_folder)
+        toolbar.addWidget(self.install_plugin_button)
+        toolbar.addWidget(self.reload_plugins_button)
+        toolbar.addWidget(self.open_plugins_folder_button)
+        toolbar.addStretch(1)
+        layout.addLayout(toolbar)
+
+        self.plugins_tabs = QTabWidget(page)
+        self.installed_plugins_tab = self._build_installed_plugins_tab()
+        self.disabled_plugins_tab = self._build_disabled_plugins_tab()
+        self.quarantine_plugins_tab = self._build_quarantine_plugins_tab()
+        self.error_plugins_tab = self._build_error_plugins_tab()
+        self.plugins_tabs.addTab(self.installed_plugins_tab, tr("ui.main.plugins_installed_tab"))
+        self.plugins_tabs.addTab(self.disabled_plugins_tab, tr("ui.main.plugins_disabled_tab"))
+        self.plugins_tabs.addTab(self.quarantine_plugins_tab, tr("ui.main.plugins_quarantine_tab"))
+        self.plugins_tabs.addTab(self.error_plugins_tab, tr("ui.main.plugins_errors_tab"))
+        layout.addWidget(self.plugins_tabs, 1)
         return page
+
+    def _build_installed_plugins_tab(self) -> QWidget:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        self.plugin_view = QListWidget(tab)
+        self.plugin_view.currentItemChanged.connect(lambda *_: self._update_plugin_buttons())
+        layout.addWidget(self.plugin_view, 1)
+
+        buttons = QHBoxLayout()
+        self.plugin_toggle_button = QPushButton(tr("ui.main.plugins_disable"), tab)
+        self.plugin_toggle_button.clicked.connect(self.disable_selected_plugin)
+        self.remove_plugin_button = QPushButton(tr("ui.common.remove"), tab)
+        self.remove_plugin_button.clicked.connect(self.remove_selected_plugin)
+        self.open_plugin_folder_button = QPushButton(tr("ui.main.plugins_open_plugin_folder"), tab)
+        self.open_plugin_folder_button.clicked.connect(self.open_selected_plugin_folder)
+        buttons.addWidget(self.plugin_toggle_button)
+        buttons.addWidget(self.remove_plugin_button)
+        buttons.addWidget(self.open_plugin_folder_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        return tab
+
+    def _build_disabled_plugins_tab(self) -> QWidget:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        self.disabled_plugin_view = QListWidget(tab)
+        self.disabled_plugin_view.currentItemChanged.connect(
+            lambda *_: self._update_plugin_buttons()
+        )
+        layout.addWidget(self.disabled_plugin_view, 1)
+
+        buttons = QHBoxLayout()
+        self.enable_disabled_button = QPushButton(tr("ui.main.plugins_enable"), tab)
+        self.enable_disabled_button.clicked.connect(self.enable_selected_plugin)
+        self.remove_disabled_button = QPushButton(tr("ui.common.remove"), tab)
+        self.remove_disabled_button.clicked.connect(self.remove_disabled_plugin)
+        buttons.addWidget(self.enable_disabled_button)
+        buttons.addWidget(self.remove_disabled_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        return tab
+
+    def _build_quarantine_plugins_tab(self) -> QWidget:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        hint = QLabel(tr("ui.main.plugins_quarantine_hint"), tab)
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.quarantine_view = QListWidget(tab)
+        self.quarantine_view.currentItemChanged.connect(lambda *_: self._update_plugin_buttons())
+        layout.addWidget(self.quarantine_view, 1)
+
+        buttons = QHBoxLayout()
+        self.activate_plugin_button = QPushButton(tr("ui.main.plugins_activate"), tab)
+        self.activate_plugin_button.setObjectName("primary")
+        self.activate_plugin_button.clicked.connect(self.activate_selected_plugin)
+        self.discard_plugin_button = QPushButton(tr("ui.main.plugins_discard"), tab)
+        self.discard_plugin_button.clicked.connect(self.discard_selected_package)
+        buttons.addWidget(self.activate_plugin_button)
+        buttons.addWidget(self.discard_plugin_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        return tab
+
+    def _build_error_plugins_tab(self) -> QWidget:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        self.plugin_errors_view = QListWidget(tab)
+        layout.addWidget(self.plugin_errors_view, 1)
+        return tab
 
     def _build_log_page(self) -> QWidget:
         page = QWidget(self)
@@ -688,16 +876,427 @@ class MainWindow(QMainWindow):
 
     def _refresh_plugins_page(self) -> None:
         self.plugin_view.clear()
-        self.plugins_count_label.setText(tr("ui.main.plugins_loaded", count=len(self._plugin_list)))
+        for plugin in self._plugin_list:
+            item = QListWidgetItem(
+                tr("ui.settings.plugin_line", title=plugin.title, plugin_id=plugin.plugin_id)
+            )
+            item.setData(Qt.ItemDataRole.UserRole, plugin.plugin_id)
+            source = self._registry.source_dir(plugin.plugin_id) if self._registry else None
+            if source is not None:
+                item.setToolTip(str(source))
+            self.plugin_view.addItem(item)
         if not self._plugin_list:
             item = QListWidgetItem(tr("ui.main.plugins_empty"))
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.plugin_view.addItem(item)
-            return
-        for plugin in self._plugin_list:
-            self.plugin_view.addItem(
-                tr("ui.settings.plugin_line", title=plugin.title, plugin_id=plugin.plugin_id)
+
+        self.disabled_plugin_view.clear()
+        self._disabled_plugins = (
+            list(self._registry.disabled_plugins()) if self._registry is not None else []
+        )
+        for disabled in self._disabled_plugins:
+            item = QListWidgetItem(
+                tr(
+                    "ui.main.plugins_disabled_line",
+                    title=disabled.title,
+                    plugin_id=disabled.plugin_id,
+                    version=disabled.version or "—",
+                )
             )
+            item.setData(Qt.ItemDataRole.UserRole, disabled.plugin_id)
+            item.setToolTip(str(disabled.path))
+            self.disabled_plugin_view.addItem(item)
+        if not self._disabled_plugins:
+            item = QListWidgetItem(tr("ui.main.plugins_disabled_empty"))
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.disabled_plugin_view.addItem(item)
+
+        self.quarantine_view.clear()
+        self._quarantine_packages = (
+            list(list_quarantined(self._registry.plugins_dir)) if self._registry is not None else []
+        )
+        for package in self._quarantine_packages:
+            publisher = package.fingerprint or tr("ui.main.plugins_unsigned")
+            item = QListWidgetItem(
+                tr(
+                    "ui.main.plugins_quarantine_line",
+                    title=package.title,
+                    plugin_id=package.plugin_id,
+                    version=package.version,
+                    publisher=publisher,
+                )
+            )
+            item.setData(Qt.ItemDataRole.UserRole, str(package.path))
+            item.setToolTip(str(package.path))
+            self.quarantine_view.addItem(item)
+        if not self._quarantine_packages:
+            item = QListWidgetItem(tr("ui.main.plugins_quarantine_empty"))
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.quarantine_view.addItem(item)
+
+        self.plugin_errors_view.clear()
+        for failure in self._plugin_failures:
+            item = QListWidgetItem(
+                tr(
+                    "ui.main.plugins_error_line",
+                    source=failure.source,
+                    message=failure.message,
+                )
+            )
+            item.setToolTip(failure.message)
+            self.plugin_errors_view.addItem(item)
+        if not self._plugin_failures:
+            item = QListWidgetItem(tr("ui.main.plugins_errors_empty"))
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.plugin_errors_view.addItem(item)
+
+        self.plugins_installed_chip.setText(
+            tr("ui.main.plugins_chip_installed", count=len(self._plugin_list))
+        )
+        self.plugins_disabled_chip.setText(
+            tr("ui.main.plugins_chip_disabled", count=len(self._disabled_plugins))
+        )
+        self.plugins_quarantine_chip.setText(
+            tr("ui.main.plugins_chip_quarantine", count=len(self._quarantine_packages))
+        )
+        self.plugins_failed_chip.setText(
+            tr("ui.main.plugins_chip_failed", count=len(self._plugin_failures))
+        )
+        self._update_plugin_buttons()
+
+    # --- менеджер плагинов -----------------------------------------------------
+
+    def choose_plugin_zip(self) -> None:
+        """Открывает выбор zip-архива плагина."""
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            tr("ui.main.plugins_install"),
+            "",
+            tr("ui.main.plugins_zip_filter"),
+        )
+        if path:
+            self.install_plugin_from_zip(Path(path))
+
+    def install_plugin_files(self, files: list[str]) -> None:
+        """Устанавливает архив, перетащенный на страницу плагинов."""
+        if len(files) != 1:
+            self._show_status(tr("ui.main.plugins_drop_single"), error=True)
+            return
+        self.install_plugin_from_zip(Path(files[0]))
+
+    def install_plugin_from_zip(self, path: Path) -> None:
+        """Проверяет архив в фоне, затем спрашивает решение о доверии."""
+        if self._registry is None:
+            self._show_status(tr("ui.main.plugins_registry_unavailable"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: inspect_plugin_zip(path),
+            on_success=lambda result: self._confirm_plugin_install(path, result),
+            on_error=self._task_failed,
+        )
+
+    def _confirm_plugin_install(self, path: Path, result: object) -> None:
+        self._set_busy(False)
+        if not isinstance(result, PackageInspection) or self._registry is None:
+            return
+
+        manifest = result.manifest
+        allow_unsigned = self._config.allow_unsigned_plugins
+        trust_publisher = False
+        if result.signed:
+            fingerprint = result.fingerprint or ""
+            if not fingerprint:
+                self._show_status(tr("error.plugin_package.public_key_invalid"), error=True)
+                return
+            if not self._trust_store.is_trusted(fingerprint):
+                if not confirm(
+                    self,
+                    tr(
+                        "ui.main.plugins_publisher_message",
+                        title=manifest.title,
+                        fingerprint=fingerprint,
+                    ),
+                    title=tr("ui.main.plugins_publisher_title"),
+                ):
+                    self._show_status(tr("ui.main.plugins_install_cancelled"))
+                    return
+                trust_publisher = True
+        elif not allow_unsigned:
+            if not confirm(
+                self,
+                tr("ui.main.plugins_unsigned_message", title=manifest.title),
+                title=tr("ui.main.plugins_unsigned_title"),
+            ):
+                self._show_status(tr("ui.main.plugins_install_cancelled"))
+                return
+            allow_unsigned = True
+
+        registry = self._registry
+        trust_store = self._trust_store
+        self._set_busy(True)
+        self._runner.run(
+            lambda: install_plugin_zip(
+                path,
+                registry.plugins_dir,
+                trust_store,
+                allow_unsigned=allow_unsigned,
+                trust_publisher=trust_publisher,
+            ),
+            on_success=self._plugin_quarantined,
+            on_error=self._task_failed,
+        )
+
+    def _plugin_quarantined(self, result: object) -> None:
+        self._set_busy(False)
+        package = result if isinstance(result, QuarantinedPackage) else None
+        self._refresh_plugins_page()
+        if package is None:
+            return
+        self.plugins_tabs.setCurrentWidget(self.quarantine_plugins_tab)
+        self._select_item_by_data(self.quarantine_view, str(package.path))
+        self._show_status(tr("ui.main.plugins_install_done", title=package.title))
+
+    def activate_selected_plugin(self) -> None:
+        """Переносит выбранный пакет из карантина в рабочий каталог."""
+        package = self._selected_package()
+        if package is None:
+            self._show_status(tr("ui.main.plugins_no_selection"))
+            return
+        if not confirm(
+            self,
+            tr("ui.main.plugins_confirm_activate", title=package.title),
+        ):
+            return
+        registry = self._registry
+        if registry is None:
+            self._show_status(tr("ui.main.plugins_registry_unavailable"), error=True)
+            return
+
+        def task() -> QuarantinedPackage:
+            activate_package(package, registry.plugins_dir)
+            registry.reload()
+            return package
+
+        self._set_busy(True)
+        self._runner.run(task, on_success=self._plugin_activated, on_error=self._task_failed)
+
+    def _plugin_activated(self, result: object) -> None:
+        self._set_busy(False)
+        self._apply_plugin_state()
+        if isinstance(result, QuarantinedPackage):
+            self._show_status(tr("ui.main.plugins_activated", title=result.title))
+
+    def disable_selected_plugin(self) -> None:
+        """Выключает выбранный установленный плагин."""
+        plugin_id = self._selected_installed_id()
+        if plugin_id is None:
+            self._show_status(tr("ui.main.plugins_no_selection"))
+            return
+        plugin = self._plugins.get(plugin_id)
+        title = plugin.title if plugin is not None else plugin_id
+        if not confirm(self, tr("ui.main.plugins_confirm_disable", title=title)):
+            return
+        registry = self._registry
+        if registry is None:
+            self._show_status(tr("ui.main.plugins_registry_unavailable"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: registry.set_enabled(plugin_id, False),
+            on_success=lambda _result: self._plugin_state_changed(
+                tr("ui.main.plugins_disabled", title=title)
+            ),
+            on_error=self._task_failed,
+        )
+
+    def enable_selected_plugin(self) -> None:
+        """Включает выбранный отключённый плагин."""
+        plugin_id = self._selected_disabled_id()
+        if plugin_id is None:
+            self._show_status(tr("ui.main.plugins_no_selection"))
+            return
+        plugin = next(
+            (item for item in self._disabled_plugins if item.plugin_id == plugin_id),
+            None,
+        )
+        title = plugin.title if plugin is not None else plugin_id
+        registry = self._registry
+        if registry is None:
+            self._show_status(tr("ui.main.plugins_registry_unavailable"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: registry.set_enabled(plugin_id, True),
+            on_success=lambda _result: self._plugin_state_changed(
+                tr("ui.main.plugins_enabled", title=title)
+            ),
+            on_error=self._task_failed,
+        )
+
+    def remove_selected_plugin(self) -> None:
+        """Удаляет выбранный установленный плагин после подтверждения."""
+        plugin_id = self._selected_installed_id()
+        if plugin_id is None:
+            self._show_status(tr("ui.main.plugins_no_selection"))
+            return
+        plugin = self._plugins.get(plugin_id)
+        title = plugin.title if plugin is not None else plugin_id
+        if not confirm(self, tr("ui.main.plugins_confirm_remove", title=title)):
+            return
+        registry = self._registry
+        if registry is None:
+            self._show_status(tr("ui.main.plugins_registry_unavailable"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: registry.remove(plugin_id),
+            on_success=lambda _result: self._plugin_state_changed(
+                tr("ui.main.plugins_removed", title=title)
+            ),
+            on_error=self._task_failed,
+        )
+
+    def remove_disabled_plugin(self) -> None:
+        """Удаляет выбранный отключённый плагин."""
+        plugin_id = self._selected_disabled_id()
+        if plugin_id is None:
+            self._show_status(tr("ui.main.plugins_no_selection"))
+            return
+        plugin = next(
+            (item for item in self._disabled_plugins if item.plugin_id == plugin_id),
+            None,
+        )
+        title = plugin.title if plugin is not None else plugin_id
+        if not confirm(self, tr("ui.main.plugins_confirm_remove", title=title)):
+            return
+        registry = self._registry
+        if registry is None:
+            self._show_status(tr("ui.main.plugins_registry_unavailable"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: registry.remove_disabled(plugin_id),
+            on_success=lambda _result: self._plugin_state_changed(
+                tr("ui.main.plugins_removed", title=title)
+            ),
+            on_error=self._task_failed,
+        )
+
+    def discard_selected_package(self) -> None:
+        """Удаляет выбранный пакет из карантина."""
+        package = self._selected_package()
+        if package is None:
+            self._show_status(tr("ui.main.plugins_no_selection"))
+            return
+        if not confirm(self, tr("ui.main.plugins_confirm_discard", title=package.title)):
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: discard_package(package),
+            on_success=lambda _result: self._discard_done(package),
+            on_error=self._task_failed,
+        )
+
+    def _discard_done(self, package: QuarantinedPackage) -> None:
+        self._set_busy(False)
+        self._refresh_plugins_page()
+        self._show_status(tr("ui.main.plugins_discarded", title=package.title))
+
+    def reload_plugins(self) -> None:
+        """Перечитывает каталог плагинов в фоне."""
+        registry = self._registry
+        if registry is None:
+            self._show_status(tr("ui.main.plugins_registry_unavailable"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            registry.reload,
+            on_success=lambda _result: self._plugin_state_changed(tr("ui.main.plugins_reloaded")),
+            on_error=self._task_failed,
+        )
+
+    def open_plugins_folder(self) -> None:
+        """Открывает каталог плагинов системным файловым менеджером."""
+        path = self._registry.plugins_dir if self._registry is not None else default_plugins_dir()
+        if not path.is_dir():
+            self._show_status(tr("ui.main.plugins_open_failed", error=path), error=True)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self._show_status(tr("ui.main.plugins_open_failed", error=path), error=True)
+
+    def open_selected_plugin_folder(self) -> None:
+        """Открывает каталог выбранного установленного плагина."""
+        plugin_id = self._selected_installed_id()
+        if plugin_id is None:
+            self._show_status(tr("ui.main.plugins_no_selection"))
+            return
+        path = self._registry.source_dir(plugin_id) if self._registry is not None else None
+        if path is None or not path.is_dir():
+            self._show_status(tr("ui.main.plugins_source_missing", plugin_id=plugin_id), error=True)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self._show_status(tr("ui.main.plugins_open_failed", error=path), error=True)
+
+    def _plugin_state_changed(self, message: str) -> None:
+        self._set_busy(False)
+        self._apply_plugin_state()
+        self._show_status(message)
+
+    def _apply_plugin_state(self) -> None:
+        if self._registry is not None:
+            self._plugin_list = list(self._registry.plugins)
+            self._plugins = {plugin.plugin_id: plugin for plugin in self._plugin_list}
+            self._plugin_failures = list(self._registry.failures)
+            self._service = self._make_service()
+        self.refresh_folders()
+
+    def _selected_installed_id(self) -> str | None:
+        return self._selected_id(self.plugin_view)
+
+    def _selected_disabled_id(self) -> str | None:
+        return self._selected_id(self.disabled_plugin_view)
+
+    @staticmethod
+    def _selected_id(widget: QListWidget) -> str | None:
+        item = widget.currentItem()
+        if item is None:
+            return None
+        value = item.data(Qt.ItemDataRole.UserRole)
+        return value if isinstance(value, str) else None
+
+    def _selected_package(self) -> QuarantinedPackage | None:
+        value = self._selected_id(self.quarantine_view)
+        if value is None:
+            return None
+        for package in self._quarantine_packages:
+            if str(package.path) == value:
+                return package
+        return None
+
+    @staticmethod
+    def _select_item_by_data(widget: QListWidget, value: str) -> None:
+        for row in range(widget.count()):
+            item = widget.item(row)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == value:
+                widget.setCurrentRow(row)
+                return
+
+    def _update_plugin_buttons(self) -> None:
+        enabled = not self._busy
+        has_installed = self._selected_installed_id() is not None
+        has_disabled = self._selected_disabled_id() is not None
+        has_package = self._selected_package() is not None
+        self.install_plugin_button.setEnabled(enabled)
+        self.reload_plugins_button.setEnabled(enabled)
+        self.open_plugins_folder_button.setEnabled(enabled)
+        self.plugin_toggle_button.setEnabled(enabled and has_installed)
+        self.remove_plugin_button.setEnabled(enabled and has_installed)
+        self.open_plugin_folder_button.setEnabled(enabled and has_installed)
+        self.enable_disabled_button.setEnabled(enabled and has_disabled)
+        self.remove_disabled_button.setEnabled(enabled and has_disabled)
+        self.activate_plugin_button.setEnabled(enabled and has_package)
+        self.discard_plugin_button.setEnabled(enabled and has_package)
 
     def _show_table_menu(self, position: QPoint) -> None:
         row = self.table.rowAt(position.y())
@@ -1196,11 +1795,13 @@ class MainWindow(QMainWindow):
 
     def report_plugin_failures(self, failures: Sequence[PluginFailure]) -> None:
         """Показывает ошибки загрузки плагинов, не останавливая приложение."""
+        self._plugin_failures = list(failures)
         for failure in failures:
             self.notifications.show_notification(
                 tr("ui.main.plugin_failed", source=failure.source),
                 failure.message,
             )
+        self._refresh_plugins_page()
 
     # --- журнал ----------------------------------------------------------------
 
@@ -1310,6 +1911,7 @@ class MainWindow(QMainWindow):
             and self._actions_available
             and self.actions_list.currentItem() is not None
         )
+        self._update_plugin_buttons()
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy

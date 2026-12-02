@@ -138,9 +138,17 @@ class SettingsForm(QWidget):
         hint.setWordWrap(True)
         hint.setObjectName("hint")
 
+        self.unsigned_check = QCheckBox(tr("ui.settings.allow_unsigned"), page)
+        self.unsigned_check.setChecked(config.allow_unsigned_plugins)
+        unsigned_hint = QLabel(tr("ui.settings.allow_unsigned_hint"), page)
+        unsigned_hint.setWordWrap(True)
+        unsigned_hint.setObjectName("hint")
+
         form.addRow(tr("ui.settings.language"), self.language_combo)
         form.addRow(tr("ui.settings.syncmeta_dir"), syncmeta_row)
         form.addRow(tr("ui.settings.plugins"), self.plugin_list)
+        form.addRow(self.unsigned_check)
+        form.addRow(unsigned_hint)
         form.addRow(hint)
         return page
 
@@ -252,6 +260,7 @@ class SettingsForm(QWidget):
             colorblind=self.colorblind_check.isChecked(),
             window_geometry=self._config.window_geometry,
             last_section=self._config.last_section,
+            allow_unsigned_plugins=self.unsigned_check.isChecked(),
             plugin_settings={
                 key: dict(value) for key, value in self._config.plugin_settings.items()
             },
@@ -276,6 +285,7 @@ class SettingsForm(QWidget):
         self._accent = normalize_accent(config.accent)
         self._update_accent_button()
         self.colorblind_check.setChecked(config.colorblind)
+        self.unsigned_check.setChecked(config.allow_unsigned_plugins)
         self.show_status("")
 
     def set_accent(self, value: str | None) -> bool:

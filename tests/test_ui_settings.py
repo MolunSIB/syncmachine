@@ -204,6 +204,27 @@ def test_form_collects_ui_preferences(qtbot: QtBot) -> None:
     assert updated.last_section == "log"
 
 
+def test_form_collects_unsigned_plugin_setting(qtbot: QtBot) -> None:
+    """Форма показывает и сохраняет разрешение неподписанных плагинов."""
+    form = make_form(AppConfig(allow_unsigned_plugins=True))
+    qtbot.addWidget(form)
+
+    assert form.unsigned_check.isChecked()
+
+    form.unsigned_check.setChecked(False)
+
+    assert form.collect_config().allow_unsigned_plugins is False
+
+
+def test_dialog_exposes_unsigned_plugin_setting(qtbot: QtBot) -> None:
+    """Диалог настроек отдаёт флажок неподписанных плагинов."""
+    dialog = make_dialog(AppConfig(allow_unsigned_plugins=True))
+    qtbot.addWidget(dialog)
+
+    assert dialog.unsigned_check.isChecked()
+    assert dialog.collect_config().allow_unsigned_plugins is True
+
+
 def test_form_rejects_invalid_accent(qtbot: QtBot) -> None:
     """Некорректный акцент показывает ошибку и не меняет значение."""
     form = make_form(AppConfig(accent="#123456"))

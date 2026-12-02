@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -17,8 +18,10 @@ from core.config import AppConfig, FolderConfig, SyncthingConfig, load_config, s
 from core.identity import Identity, generate_identity
 from core.peer_store import Peer, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
-from core.plugin_registry import PluginFailure
+from core.plugin_registry import PluginFailure, PluginRegistry
+from core.plugin_trust import PublisherTrustStore
 from core.sync_engine import FolderStatus, FolderType
+from tests.fakes.plugin_package import make_plugin_zip
 from ui.main_window import MainWindow
 
 FOLDER_ID = "1" * 32
@@ -801,3 +804,124 @@ def test_shortcut_focuses_folder_search(
 
     assert env.window.stack.currentIndex() == 0
     assert env.window.search_edit.selectedText() == "мир"
+
+
+PLUGIN_SOURCE = """
+from core.plugin_base import FieldSpec, FolderPlugin
+
+
+class Demo(FolderPlugin):
+    plugin_id = "demo"
+    title = "Демо"
+
+    def folder_schema(self):
+        return (FieldSpec("mode", "Режим"),)
+
+
+PLUGIN = Demo()
+"""
+
+
+def make_registry(tmp_path: Path) -> PluginRegistry:
+    """Реестр с одним установленным плагином и манифестом."""
+    plugins_dir = tmp_path / "plugins"
+    package = plugins_dir / "demo"
+    package.mkdir(parents=True)
+    (package / "plugin.py").write_text(PLUGIN_SOURCE, encoding="utf-8")
+    (package / "plugin.json").write_text(
+        json.dumps(
+            {"plugin_id": "demo", "title": "Демо", "version": "1.0.0"},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    registry = PluginRegistry(plugins_dir)
+    registry.discover()
+    return registry
+
+
+def make_registry_window(
+    qtbot: QtBot,
+    tmp_path: Path,
+    registry: PluginRegistry,
+    trust: PublisherTrustStore,
+) -> MainWindow:
+    """Окно, подключённое к реальному реестру плагинов."""
+    window = MainWindow(
+        AppConfig(),
+        PeerStore(tmp_path / "peer_store.json"),
+        [],
+        generate_identity(),
+        client_factory=lambda _config: FakeSyncthing(),
+        plugin_registry=registry,
+        plugin_trust_store=trust,
+        config_path=tmp_path / "config.json",
+        refresh_interval_ms=0,
+    )
+    qtbot.addWidget(window)
+    return window
+
+
+def test_plugin_manager_shows_registry_state(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Страница плагинов отражает установленные и отключённые плагины."""
+    registry = make_registry(tmp_path)
+    window = make_registry_window(
+        qtbot,
+        tmp_path,
+        registry,
+        PublisherTrustStore(tmp_path / "trust.json"),
+    )
+
+    window.show_section("plugins")
+
+    assert window.plugin_view.count() == 1
+    assert "1" in window.plugins_installed_chip.text()
+    assert window.plugin_view.currentItem() is None
+
+    registry.set_enabled("demo", False)
+    window._apply_plugin_state()  # type: ignore[attr-defined]
+
+    assert "0" in window.plugins_installed_chip.text()
+    assert "1" in window.plugins_disabled_chip.text()
+    assert "Демо" in window.disabled_plugin_view.item(0).text()
+
+    registry.set_enabled("demo", True)
+    window._apply_plugin_state()  # type: ignore[attr-defined]
+
+    assert "1" in window.plugins_installed_chip.text()
+    assert "0" in window.plugins_disabled_chip.text()
+    assert window.disabled_plugin_view.item(0).text()
+
+
+def test_plugin_manager_installs_trusted_zip(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Доверенный подписанный архив попадает в карантин без вопросов."""
+    spec = make_plugin_zip(tmp_path, sign=True)
+    assert spec.fingerprint is not None
+    assert spec.public_key is not None
+    trust = PublisherTrustStore(tmp_path / "trust.json")
+    trust.trust(spec.fingerprint, spec.public_key, "Tester")
+    registry = PluginRegistry(tmp_path / "plugins")
+    registry.discover()
+    window = make_registry_window(qtbot, tmp_path, registry, trust)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: True)
+
+    window.show_section("plugins")
+    window.install_plugin_from_zip(spec.path)
+
+    qtbot.waitUntil(lambda: len(window._quarantine_packages) == 1, timeout=5000)  # type: ignore[attr-defined]
+    assert "1" in window.plugins_quarantine_chip.text()
+    assert window.quarantine_view.currentItem() is not None
+
+    window.discard_selected_package()
+
+    qtbot.waitUntil(lambda: not window._quarantine_packages, timeout=5000)  # type: ignore[attr-defined]
+    assert "0" in window.plugins_quarantine_chip.text()
