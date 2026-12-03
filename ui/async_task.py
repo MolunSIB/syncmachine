@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
 from core.errors import SyncMachineError
 from core.i18n import tr
@@ -90,9 +90,6 @@ class TaskRunner(QObject):
         self._pool = pool or QThreadPool.globalInstance()
         self._tasks: set[Task] = set()
         self._bridges: set[_TaskBridge] = set()
-        # Снятые с учёта задачи удерживаются ещё один цикл событий: сигнал
-        # отправлен из рабочего потока, и удалять отправитель сразу опасно.
-        self._retained: set[Task] = set()
 
     @property
     def busy(self) -> bool:
@@ -119,8 +116,3 @@ class TaskRunner(QObject):
     def _forget(self, task: Task, bridge: _TaskBridge) -> None:
         self._tasks.discard(task)
         self._bridges.discard(bridge)
-        self._retained.add(task)
-        QTimer.singleShot(0, lambda: self._release(task))
-
-    def _release(self, task: Task) -> None:
-        self._retained.discard(task)
