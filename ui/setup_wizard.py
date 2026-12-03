@@ -39,6 +39,7 @@ from core.syncthing_install import (
     download_latest_syncthing,
     install_bundled_syncthing,
     install_external_syncthing,
+    syncthing_binary_name,
 )
 from ui.async_task import TaskRunner
 
@@ -250,9 +251,9 @@ class SetupWizard(QWizard):
     def _browse_executable(self) -> None:
         selected, _filter = QFileDialog.getOpenFileName(
             self,
-            tr("ui.setup.choose_exe"),
+            tr("ui.setup.choose_exe", name=syncthing_binary_name()),
             "",
-            tr("ui.setup.exe_filter"),
+            tr("ui.setup.exe_filter", name=syncthing_binary_name()),
         )
         if selected:
             self.source_external.setChecked(True)

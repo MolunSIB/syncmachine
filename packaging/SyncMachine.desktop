@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SyncMachine
+GenericName=Folder Synchronization
+Comment=Synchronize folders through Syncthing
+Exec=SyncMachine
+Icon=syncmachine
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=sync;folder;syncthing;
+StartupWMClass=SyncMachine

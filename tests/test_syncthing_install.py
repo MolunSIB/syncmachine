@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import stat
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -60,9 +62,12 @@ class FakeSession:
         return response
 
 
-def make_release_payload(version: str = "2.1.7") -> dict[str, object]:
+def make_release_payload(
+    version: str = "2.1.7",
+    archive_name: str | None = None,
+) -> dict[str, object]:
     """Ответ GitHub API с нужными файлами релиза."""
-    archive = f"syncthing-windows-amd64-v{version}.zip"
+    archive = archive_name or f"syncthing-windows-amd64-v{version}.zip"
     return {
         "tag_name": f"v{version}",
         "assets": [
@@ -94,6 +99,28 @@ def binary_zip_bytes(data: bytes = b"binary") -> bytes:
     return buffer.getvalue()
 
 
+def write_tar(path: Path, files: dict[str, bytes], *, mode: int = 0o755) -> Path:
+    """Создаёт tar.gz из словаря путей и содержимого."""
+    with tarfile.open(path, "w:gz") as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = mode
+            archive.addfile(info, io.BytesIO(data))
+    return path
+
+
+def binary_tar_bytes(data: bytes = b"binary") -> bytes:
+    """Linux-архив Syncthing с вложенным бинарником."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo("syncthing-linux-amd64-v2.1.7/syncthing")
+        info.size = len(data)
+        info.mode = 0o755
+        archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
 def test_latest_release_finds_windows_assets() -> None:
     """Версия и ссылки берутся из последнего релиза."""
     session = FakeSession({install.GITHUB_API_LATEST: FakeResponse(payload=make_release_payload())})
@@ -106,10 +133,41 @@ def test_latest_release_finds_windows_assets() -> None:
     assert release.checksum_url == "https://example/checksums"
 
 
-def test_latest_release_requires_windows_platform() -> None:
-    """На других платформах автоматическая загрузка не обещается."""
+def test_latest_release_finds_linux_amd64_assets() -> None:
+    """Для Linux выбирается tar.gz нужной архитектуры."""
+    archive = "syncthing-linux-amd64-v2.1.7.tar.gz"
+    payload = make_release_payload(archive_name=archive)
+    session = FakeSession({install.GITHUB_API_LATEST: FakeResponse(payload=payload)})
+
+    release = install.latest_release(
+        session,  # type: ignore[arg-type]
+        platform_name="linux",
+        machine="x86_64",
+    )
+
+    assert release.archive_name == archive
+    assert release.archive_url.endswith(".tar.gz")
+
+
+def test_latest_release_finds_linux_arm64_assets() -> None:
+    """Архитектура aarch64 отображается на linux-arm64."""
+    archive = "syncthing-linux-arm64-v2.1.7.tar.gz"
+    payload = make_release_payload(archive_name=archive)
+    session = FakeSession({install.GITHUB_API_LATEST: FakeResponse(payload=payload)})
+
+    release = install.latest_release(
+        session,  # type: ignore[arg-type]
+        platform_name="linux",
+        machine="aarch64",
+    )
+
+    assert release.archive_name == archive
+
+
+def test_latest_release_requires_supported_platform() -> None:
+    """На неподдерживаемой платформе автоматическая загрузка не обещается."""
     with pytest.raises(SyncthingInstallError):
-        install.latest_release(platform_name="linux")
+        install.latest_release(platform_name="darwin", machine="arm64")
 
 
 def test_latest_release_reports_network_error() -> None:
@@ -231,6 +289,111 @@ def test_install_from_zip_checks_sha256(tmp_path: Path) -> None:
         install.install_from_zip(archive, tmp_path / "managed", expected_sha256="0" * 64)
 
     assert not (tmp_path / "managed" / install.syncthing_binary_name()).exists()
+
+
+def test_install_from_archive_copies_linux_binary(tmp_path: Path) -> None:
+    """tar.gz с Linux-бинарником устанавливается и получает права запуска."""
+    archive = write_tar(
+        tmp_path / "release.tar.gz",
+        {"syncthing-linux-amd64-v2.1.7/syncthing": b"linux-binary"},
+    )
+
+    target = install.install_from_archive(
+        archive,
+        tmp_path / "managed",
+        expected_sha256=install.sha256_file(archive),
+    )
+
+    assert target.read_bytes() == b"linux-binary"
+    assert target.name == install.syncthing_binary_name()
+    if os.name == "posix":
+        assert target.stat().st_mode & stat.S_IXUSR
+
+
+def test_install_from_archive_dispatches_zip(tmp_path: Path) -> None:
+    """zip-архив Windows устанавливается через прежний путь."""
+    archive = write_zip(tmp_path / "release.zip", {"nested/syncthing.exe": b"windows-binary"})
+
+    target = install.install_from_archive(archive, tmp_path / "managed")
+
+    assert target.read_bytes() == b"windows-binary"
+
+
+def test_install_from_archive_rejects_unknown_format(tmp_path: Path) -> None:
+    """Неподдерживаемое расширение не пытаются распаковать."""
+    archive = tmp_path / "release.rar"
+    archive.write_bytes(b"not an archive")
+
+    with pytest.raises(SyncthingInstallError):
+        install.install_from_archive(archive, tmp_path / "managed")
+
+
+def test_install_from_tar_requires_linux_binary(tmp_path: Path) -> None:
+    """tar.gz без файла syncthing отклоняется."""
+    archive = write_tar(tmp_path / "release.tar.gz", {"readme.txt": b"text"})
+
+    with pytest.raises(SyncthingInstallError):
+        install.install_from_archive(archive, tmp_path / "managed")
+
+
+def test_install_from_tar_rejects_traversal(tmp_path: Path) -> None:
+    """Выход за пределы каталога распаковки запрещён и в tar."""
+    archive = write_tar(tmp_path / "release.tar.gz", {"../escape": b"bad"})
+
+    with pytest.raises(SyncthingInstallError):
+        install.install_from_archive(archive, tmp_path / "managed")
+
+    assert not (tmp_path / "escape").exists()
+
+
+def test_install_from_tar_rejects_symlink(tmp_path: Path) -> None:
+    """Символические ссылки в tar отклоняются."""
+    archive_path = tmp_path / "release.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        info = tarfile.TarInfo("syncthing")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        archive.addfile(info)
+
+    with pytest.raises(SyncthingInstallError):
+        install.install_from_archive(archive_path, tmp_path / "managed")
+
+
+def test_install_from_tar_rejects_special_file(tmp_path: Path) -> None:
+    """Устройства и другие специальные файлы не поддерживаются."""
+    archive_path = tmp_path / "release.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        info = tarfile.TarInfo("syncthing")
+        info.type = tarfile.CHRTYPE
+        archive.addfile(info)
+
+    with pytest.raises(SyncthingInstallError):
+        install.install_from_archive(archive_path, tmp_path / "managed")
+
+
+def test_install_from_tar_limits_file_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ограничение на число файлов действует и для tar."""
+    monkeypatch.setattr(install, "MAX_ARCHIVE_FILES", 1)
+    archive = write_tar(
+        tmp_path / "release.tar.gz",
+        {"a/syncthing": b"binary", "a/readme.txt": b"text"},
+    )
+
+    with pytest.raises(SyncthingInstallError):
+        install.install_from_archive(archive, tmp_path / "managed")
+
+
+def test_install_from_tar_limits_total_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Суммарный размер tar-архива ограничен."""
+    monkeypatch.setattr(install, "MAX_ARCHIVE_BYTES", 2)
+    archive = write_tar(tmp_path / "release.tar.gz", {"syncthing": b"binary"})
+
+    with pytest.raises(SyncthingInstallError):
+        install.install_from_archive(archive, tmp_path / "managed")
 
 
 def test_install_from_zip_requires_existing_archive(tmp_path: Path) -> None:
@@ -385,6 +548,33 @@ def test_download_latest_verifies_and_installs(tmp_path: Path) -> None:
     )
 
     assert target.read_bytes() == b"downloaded"
+
+
+def test_download_latest_installs_linux_tar(tmp_path: Path) -> None:
+    """Для Linux скачивается tar.gz и распаковывается с проверкой хеша."""
+    archive = binary_tar_bytes(b"downloaded-linux")
+    archive_name = "syncthing-linux-amd64-v2.1.7.tar.gz"
+    payload = make_release_payload(archive_name=archive_name)
+    checksum_text = f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n"
+    session = FakeSession(
+        {
+            install.GITHUB_API_LATEST: FakeResponse(payload=payload),
+            "https://example/checksums": FakeResponse(text=checksum_text),
+            f"https://example/{archive_name}": FakeResponse(
+                content=archive,
+                headers={"Content-Length": str(len(archive))},
+            ),
+        }
+    )
+
+    target = install.download_latest_syncthing(
+        tmp_path / "managed",
+        session=session,  # type: ignore[arg-type]
+        platform_name="linux",
+        machine="x86_64",
+    )
+
+    assert target.read_bytes() == b"downloaded-linux"
 
 
 def test_download_latest_requires_checksum_entry(tmp_path: Path) -> None:

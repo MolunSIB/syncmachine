@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QDialog
 
+from core import syncthing_install
 from core.bootstrap import BootstrapConfig
 from core.errors import SyncthingInstallError
 from core.i18n import LOCALE_ENV_VAR, get_locale
@@ -37,7 +38,7 @@ def make_defaults(tmp_path: Path) -> BootstrapConfig:
 
 def make_bundled(tmp_path: Path) -> Path:
     """Файл, который мастер считает встроенной копией."""
-    bundled = tmp_path / "vendor" / "syncthing.exe"
+    bundled = tmp_path / "vendor" / syncthing_install.syncthing_binary_name()
     bundled.parent.mkdir(parents=True, exist_ok=True)
     bundled.write_bytes(b"bundled")
     return bundled
@@ -45,7 +46,7 @@ def make_bundled(tmp_path: Path) -> Path:
 
 def make_manager_target(defaults: BootstrapConfig) -> Path:
     """Заранее созданный управляемый бинарник."""
-    target = defaults.syncthing_path / "syncthing.exe"
+    target = defaults.syncthing_path / syncthing_install.syncthing_binary_name()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"managed")
     return target
@@ -82,7 +83,7 @@ def test_wizard_falls_back_to_download(
     monkeypatch.setattr(
         wizard_module,
         "bundled_syncthing_path",
-        lambda: tmp_path / "missing" / "syncthing.exe",
+        lambda: tmp_path / "missing" / syncthing_install.syncthing_binary_name(),
     )
 
     wizard = SetupWizard(defaults=make_defaults(tmp_path))
@@ -169,7 +170,7 @@ def test_missing_external_executable_is_reported(
     )
     wizard = SetupWizard(defaults=make_defaults(tmp_path))
     wizard.source_external.setChecked(True)
-    wizard.exe_edit.setText(str(tmp_path / "missing" / "syncthing.exe"))
+    wizard.exe_edit.setText(str(tmp_path / "missing" / syncthing_install.syncthing_binary_name()))
 
     assert wizard._validate_syncthing() is False
     assert messages
@@ -228,11 +229,11 @@ def test_accept_installs_bundled_copy(
 def test_accept_installs_external_copy(
     qapp: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Внешний syncthing.exe копируется выбранным способом."""
+    """Внешний исполняемый файл копируется выбранным способом."""
     monkeypatch.setattr(wizard_module, "bundled_syncthing_path", lambda: tmp_path / "missing")
     defaults = make_defaults(tmp_path)
     make_manager_target(defaults)
-    external = tmp_path / "downloads" / "syncthing.exe"
+    external = tmp_path / "downloads" / syncthing_install.syncthing_binary_name()
     external.parent.mkdir()
     external.write_bytes(b"external")
     copied: list[Path] = []

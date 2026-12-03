@@ -1,7 +1,7 @@
 """Формирование релизных файлов SyncMachine.
 
-Собирает exe, подписанный zip плагина Minecraft и файл контрольных сумм
-``SHA256SUMS.txt`` в каталоге ``dist``.
+Собирает приложение для текущей платформы, подписанный zip плагина Minecraft
+и файл контрольных сумм ``SHA256SUMS.txt`` в каталоге ``dist``.
 """
 
 from __future__ import annotations
@@ -15,7 +15,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from tools.build_windows import APP_VERSION, build, sha256_file  # noqa: E402
+from core.version import APP_VERSION  # noqa: E402
+from tools.build_linux import build as build_linux  # noqa: E402
+from tools.build_linux import release_arch  # noqa: E402
+from tools.build_windows import build as build_windows  # noqa: E402
+from tools.build_windows import sha256_file  # noqa: E402
 from tools.pack_plugin import PackResult, pack_plugin  # noqa: E402
 
 DIST = PROJECT_ROOT / "dist"
@@ -64,26 +68,35 @@ def write_checksums(paths: list[Path]) -> Path:
     return target
 
 
+def expected_artifact() -> Path:
+    """Путь к уже собранному приложению текущей платформы."""
+    if sys.platform == "win32":
+        return DIST / f"SyncMachine-{APP_VERSION}-win-x64.exe"
+    return DIST / f"SyncMachine-{APP_VERSION}-linux-{release_arch()}.tar.gz"
+
+
 def main(argv: list[str] | None = None) -> int:
     """Собирает все релизные артефакты."""
     parser = argparse.ArgumentParser(description="Собрать файлы релиза.")
     parser.add_argument("--key", type=Path, help="ключ подписи плагина")
-    parser.add_argument("--skip-build", action="store_true", help="не пересобирать exe")
+    parser.add_argument("--skip-build", action="store_true", help="не пересобирать приложение")
     args = parser.parse_args(argv)
 
     DIST.mkdir(parents=True, exist_ok=True)
     if args.skip_build:
-        executable = DIST / f"SyncMachine-{APP_VERSION}-win-x64.exe"
+        executable = expected_artifact()
         if not executable.is_file():
-            raise SystemExit(f"Нет собранного exe: {executable}")
+            raise SystemExit(f"Нет собранного приложения: {executable}")
+    elif sys.platform == "win32":
+        executable = build_windows()
     else:
-        executable = build()
+        executable = build_linux()
 
     plugin = pack_minecraft(key=args.key)
     licenses = copy_licenses()
     checksums = write_checksums([executable, plugin.path, *licenses])
 
-    print(f"Exe: {executable} ({executable.stat().st_size} байт)")
+    print(f"Приложение: {executable} ({executable.stat().st_size} байт)")
     print(f"Плагин: {plugin.path}")
     print(f"Отпечаток ключа: {plugin.fingerprint}")
     if plugin.key_created:

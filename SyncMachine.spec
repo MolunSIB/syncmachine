@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Сборка одного исполняемого файла SyncMachine для Windows."""
+"""Сборка одного исполняемого файла SyncMachine для Windows и Linux."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve()
 VERSION_FILE = os.environ.get("SYNCMACHINE_VERSION_FILE") or None
-SYNCTHING = ROOT / "vendor" / "syncthing" / "syncthing.exe"
+BINARY_NAME = "syncthing.exe" if os.name == "nt" else "syncthing"
+SYNCTHING = ROOT / "vendor" / "syncthing" / BINARY_NAME
+ICON_NAME = "icon.ico" if os.name == "nt" else "icon.png"
 
 if not SYNCTHING.is_file():
-    raise SystemExit("Не найден vendor/syncthing/syncthing.exe")
+    raise SystemExit(f"Не найден vendor/syncthing/{BINARY_NAME}")
 
 analysis = Analysis(
     [str(ROOT / "main.py")],
@@ -50,6 +52,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(ROOT / "assets" / "icon.ico"),
-    version=VERSION_FILE,
+    icon=str(ROOT / "assets" / ICON_NAME),
+    version=VERSION_FILE if os.name == "nt" else None,
 )
