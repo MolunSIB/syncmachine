@@ -15,6 +15,9 @@ config.json
 peer_store.json
 *.log
 
+# Встроенный Syncthing скачивается перед сборкой
+vendor/syncthing/
+
 # Инструменты
 .pytest_cache/
 .mypy_cache/

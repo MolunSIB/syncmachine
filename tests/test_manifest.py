@@ -158,7 +158,12 @@ def test_cache_invalidated_when_file_changes(
     monkeypatch.setattr(manifest_module, "_hash_file", counting_hash)
 
     build_manifest(root, cache=HashCache(cache_path))
-    write_file(root / "a.txt", "two")
+    changed = root / "a.txt"
+    write_file(changed, "two")
+    # Файловые системы с грубым разрешением времени могут сохранить mtime,
+    # поэтому сдвигаем его явно.
+    current = changed.stat().st_mtime_ns
+    os.utime(changed, ns=(current + 2_000_000_000, current + 2_000_000_000))
     manifest = build_manifest(root, cache=HashCache(cache_path))
     assert len(calls) == 2
     assert manifest.entries["a.txt"].size == 3

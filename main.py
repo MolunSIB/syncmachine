@@ -18,7 +18,8 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from core import paths
-from core.config import AppConfig, SyncthingConfig, load_or_create_config
+from core.bootstrap import BootstrapConfig, apply_bootstrap, load_bootstrap, save_bootstrap
+from core.config import AppConfig, SyncthingConfig, load_or_create_config, save_config
 from core.errors import SyncMachineError
 from core.folder_service import SyncthingApi
 from core.i18n import (
@@ -35,8 +36,11 @@ from core.peer_store import PeerStore
 from core.plugin_base import FolderPlugin
 from core.plugin_registry import PluginFailure, PluginRegistry
 from core.sync_engine import SyncthingClient
+from core.syncthing_manager import SyncthingManager
+from core.version import APP_VERSION
 from ui.main_window import MainWindow
 from ui.notifications import show_error
+from ui.setup_wizard import run_setup_wizard
 
 logger = logging.getLogger(__name__)
 
@@ -79,15 +83,23 @@ def build_app(
     *,
     plugins_dir: Path | None = None,
     client_factory: ClientFactory = SyncthingClient,
+    syncthing_manager: SyncthingManager | None = None,
 ) -> AppContext:
     """Собирает слои приложения и возвращает готовый контекст."""
     paths.ensure_app_home()
     setup_logging()
     app.setApplicationName(paths.APP_NAME)
     app.setApplicationDisplayName(paths.APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
     app.setStyle("Fusion")
 
     config = load_or_create_config()
+    if syncthing_manager is not None:
+        managed = syncthing_manager.app_config()
+        if config.syncthing != managed:
+            config.syncthing = managed
+            save_config(config)
+        syncthing_manager.start(wait=False)
     _apply_locale(config)
     identity = load_or_create()
 
@@ -118,10 +130,34 @@ def build_app(
     )
 
 
-def run(app: QApplication) -> int:
+def _prepare_bootstrap(app: QApplication) -> tuple[BootstrapConfig | None, SyncthingManager | None]:
+    """Находит или создаёт указатель каталогов и менеджер Syncthing.
+
+    Переменная ``SYNCMACHINE_HOME`` означает переносимый режим или тесты:
+    мастер первого запуска в этом случае не показывается.
+    """
+    if os.environ.get(paths.HOME_ENV_VAR):
+        return None, None
+
+    config = load_bootstrap()
+    if config is None:
+        config = run_setup_wizard()
+        if config is None:
+            return None, None
+        save_bootstrap(config)
+
+    apply_bootstrap(config)
+    manager = SyncthingManager(config.syncthing_path, config.syncthing_executable)
+    return config, manager
+
+
+def run(app: QApplication, syncthing_manager: SyncthingManager | None = None) -> int:
     """Показывает главное окно, согласует конфигурацию и запускает цикл событий."""
     try:
-        context = build_app(app)
+        if syncthing_manager is None:
+            context = build_app(app)
+        else:
+            context = build_app(app, syncthing_manager=syncthing_manager)
     except SyncMachineError as exc:
         show_error(None, str(exc))
         return 1
@@ -132,13 +168,24 @@ def run(app: QApplication) -> int:
 
     context.window.show()
     context.window.reconcile_startup()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        if syncthing_manager is not None:
+            syncthing_manager.stop()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Создаёт ``QApplication`` и запускает приложение."""
+    """Создаёт ``QApplication``, готовит каталоги и запускает приложение."""
     app = QApplication(list(argv) if argv is not None else sys.argv)
-    return run(app)
+    try:
+        config, manager = _prepare_bootstrap(app)
+    except SyncMachineError as exc:
+        show_error(None, str(exc))
+        return 1
+    if config is None and not os.environ.get(paths.HOME_ENV_VAR):
+        return 1
+    return run(app, syncthing_manager=manager)
 
 
 if __name__ == "__main__":

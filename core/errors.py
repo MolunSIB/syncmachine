@@ -59,3 +59,15 @@ class PluginPackageError(SyncMachineError):
 
 class PluginTrustError(SyncMachineError):
     """Хранилище доверия издателей плагинов повреждено или недоступно."""
+
+
+class BootstrapError(SyncMachineError):
+    """Указатель каталогов приложения отсутствует или повреждён."""
+
+
+class SyncthingInstallError(SyncMachineError):
+    """Не удалось установить или обновить двоичный файл Syncthing."""
+
+
+class SyncthingProcessError(SyncMachineError):
+    """Управляемый процесс Syncthing не запустился или не остановился."""

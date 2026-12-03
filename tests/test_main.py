@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 import main as main_module
-from core.config import AppConfig, save_config
+from core.bootstrap import BootstrapConfig
+from core.config import AppConfig, SyncthingConfig, load_config, save_config
 from core.errors import ConfigError
 from core.i18n import get_locale, tr
 from main import AppContext, build_app, run
@@ -227,16 +228,189 @@ def test_run_wraps_unexpected_error(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "boom" in messages[0]
 
 
-def test_main_creates_application(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main() создаёт QApplication и возвращает код run()."""
-    created: list[list[str]] = []
+class FakeApplication:
+    """Приложение, запоминающее аргументы командной строки."""
 
-    class FakeApplication:
+    def __init__(self, argv: list[str]) -> None:
+        self.argv = argv
+
+
+def make_bootstrap(tmp_path: Path) -> BootstrapConfig:
+    """Конфигурация указателя внутри временного каталога."""
+    return BootstrapConfig(
+        data_dir=str(tmp_path / "data"),
+        plugins_dir=str(tmp_path / "plugins"),
+        syncthing_dir=str(tmp_path / "syncthing"),
+    )
+
+
+def test_main_creates_application(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """main() создаёт QApplication, готовит каталоги и возвращает код run()."""
+    created: list[list[str]] = []
+    manager = SimpleNamespace()
+    calls: list[tuple[object, object]] = []
+
+    class RecordingApplication(FakeApplication):
         def __init__(self, argv: list[str]) -> None:
+            super().__init__(argv)
             created.append(argv)
 
-    monkeypatch.setattr(main_module, "QApplication", FakeApplication)
-    monkeypatch.setattr(main_module, "run", lambda app: 7)
+    monkeypatch.setattr(main_module, "QApplication", RecordingApplication)
+    monkeypatch.setattr(
+        main_module,
+        "_prepare_bootstrap",
+        lambda app: (make_bootstrap(tmp_path), manager),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "run",
+        lambda app, syncthing_manager=None: calls.append((app, syncthing_manager)) or 7,
+    )
 
     assert main_module.main(["--demo"]) == 7
     assert created == [["--demo"]]
+    assert calls[0][1] is manager
+
+
+def test_main_stops_when_setup_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отмена мастера завершает запуск без окна."""
+    monkeypatch.delenv(main_module.paths.HOME_ENV_VAR, raising=False)
+    monkeypatch.setattr(main_module, "QApplication", FakeApplication)
+    monkeypatch.setattr(main_module, "_prepare_bootstrap", lambda app: (None, None))
+    monkeypatch.setattr(
+        main_module,
+        "run",
+        lambda *args, **kwargs: pytest.fail("run не должен вызываться"),
+    )
+
+    assert main_module.main([]) == 1
+
+
+def test_main_allows_portable_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SYNCMACHINE_HOME запускает приложение без мастера."""
+    monkeypatch.setenv(main_module.paths.HOME_ENV_VAR, "portable")
+    monkeypatch.setattr(main_module, "QApplication", FakeApplication)
+    monkeypatch.setattr(main_module, "_prepare_bootstrap", lambda app: (None, None))
+    monkeypatch.setattr(main_module, "run", lambda app, syncthing_manager=None: 5)
+
+    assert main_module.main([]) == 5
+
+
+def test_prepare_bootstrap_skips_wizard_in_portable_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """При заданном каталоге данных мастер не показывается."""
+    monkeypatch.setenv(main_module.paths.HOME_ENV_VAR, str(tmp_path))
+    monkeypatch.setattr(
+        main_module,
+        "run_setup_wizard",
+        lambda: pytest.fail("мастер не должен открываться"),
+    )
+
+    assert main_module._prepare_bootstrap(FakeApplication([])) == (None, None)  # type: ignore[arg-type]
+
+
+def test_prepare_bootstrap_loads_existing_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Сохранённый указатель применяется и создаёт менеджер Syncthing."""
+    monkeypatch.delenv(main_module.paths.HOME_ENV_VAR, raising=False)
+    config = make_bootstrap(tmp_path)
+    applied: list[BootstrapConfig] = []
+    monkeypatch.setattr(main_module, "load_bootstrap", lambda: config)
+    monkeypatch.setattr(main_module, "apply_bootstrap", applied.append)
+
+    result, manager = main_module._prepare_bootstrap(FakeApplication([]))  # type: ignore[arg-type]
+
+    assert result == config
+    assert applied == [config]
+    assert manager is not None
+    assert manager.home == config.syncthing_path
+    assert manager.executable == config.syncthing_executable
+
+
+def test_prepare_bootstrap_saves_wizard_result(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Выбор мастера сохраняется перед применением."""
+    monkeypatch.delenv(main_module.paths.HOME_ENV_VAR, raising=False)
+    config = make_bootstrap(tmp_path)
+    saved: list[BootstrapConfig] = []
+    applied: list[BootstrapConfig] = []
+    monkeypatch.setattr(main_module, "load_bootstrap", lambda: None)
+    monkeypatch.setattr(main_module, "run_setup_wizard", lambda: config)
+    monkeypatch.setattr(main_module, "save_bootstrap", saved.append)
+    monkeypatch.setattr(main_module, "apply_bootstrap", applied.append)
+
+    result, manager = main_module._prepare_bootstrap(FakeApplication([]))  # type: ignore[arg-type]
+
+    assert result == config
+    assert saved == [config]
+    assert applied == [config]
+    assert manager is not None
+
+
+def test_prepare_bootstrap_returns_none_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отмена мастера не создаёт менеджер и не пишет указатель."""
+    monkeypatch.delenv(main_module.paths.HOME_ENV_VAR, raising=False)
+    monkeypatch.setattr(main_module, "load_bootstrap", lambda: None)
+    monkeypatch.setattr(main_module, "run_setup_wizard", lambda: None)
+    monkeypatch.setattr(
+        main_module,
+        "save_bootstrap",
+        lambda config: pytest.fail("указатель не должен сохраняться"),
+    )
+
+    assert main_module._prepare_bootstrap(FakeApplication([])) == (None, None)  # type: ignore[arg-type]
+
+
+def test_build_app_applies_managed_syncthing(
+    qapp: object,
+    app_home: Path,
+    tmp_path: Path,
+) -> None:
+    """Параметры управляемого Syncthing попадают в конфигурацию."""
+    manager = SimpleNamespace(
+        app_config=lambda: SyncthingConfig(
+            url="http://127.0.0.1:9000",
+            api_key="managed-key",
+            timeout=12.0,
+        ),
+        start=lambda **kwargs: True,
+    )
+
+    context = build_app(
+        qapp,  # type: ignore[arg-type]
+        plugins_dir=make_plugins_dir(tmp_path),
+        syncthing_manager=manager,  # type: ignore[arg-type]
+    )
+    try:
+        assert context.config.syncthing.url == "http://127.0.0.1:9000"
+        assert context.config.syncthing.api_key == "managed-key"
+        saved = load_config(app_home / "config.json")
+        assert saved.syncthing.api_key == "managed-key"
+    finally:
+        context.window.close()
+
+
+def test_run_stops_managed_syncthing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Менеджер останавливается при выходе из цикла событий."""
+    window = FakeWindow()
+    context = SimpleNamespace(window=window)
+    stopped: list[bool] = []
+    manager = SimpleNamespace(stop=lambda: stopped.append(True))
+    monkeypatch.setattr(main_module, "build_app", lambda app, **kwargs: context)
+
+    code = run(FakeApp(3), syncthing_manager=manager)  # type: ignore[arg-type]
+
+    assert code == 3
+    assert stopped == [True]
