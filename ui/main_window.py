@@ -752,7 +752,11 @@ class MainWindow(QMainWindow):
         self._update_stats()
         self._refresh_peers_page()
         self._refresh_plugins_page()
-        self._update_empty_state(bool(self._config.folders), bool(folders))
+        self._update_empty_state(
+            bool(self._config.folders),
+            bool(folders),
+            update_status=not preserve_details,
+        )
         if not preserve_details or selected != self.selected_folder_id():
             self._on_selection_changed()
         else:
@@ -839,15 +843,23 @@ class MainWindow(QMainWindow):
         self.peers_chip.setText(tr("ui.main.stats_peers", count=len(self._peer_store.peers())))
         self.plugins_chip.setText(tr("ui.main.stats_plugins", count=len(self._plugin_list)))
 
-    def _update_empty_state(self, has_folders: bool, has_visible: bool) -> None:
+    def _update_empty_state(
+        self,
+        has_folders: bool,
+        has_visible: bool,
+        *,
+        update_status: bool = True,
+    ) -> None:
         if not has_folders:
             self.empty_label.setText(tr("ui.main.empty_hint"))
             self.empty_label.show()
-            self._show_status(tr("ui.main.no_folders"))
+            if update_status:
+                self._show_status(tr("ui.main.no_folders"))
         elif not has_visible:
             self.empty_label.setText(tr("ui.main.no_matches"))
             self.empty_label.show()
-            self._show_status(tr("ui.main.no_matches"))
+            if update_status:
+                self._show_status(tr("ui.main.no_matches"))
         else:
             self.empty_label.hide()
 

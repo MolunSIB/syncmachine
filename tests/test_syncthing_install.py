@@ -125,7 +125,11 @@ def test_latest_release_finds_windows_assets() -> None:
     """Версия и ссылки берутся из последнего релиза."""
     session = FakeSession({install.GITHUB_API_LATEST: FakeResponse(payload=make_release_payload())})
 
-    release = install.latest_release(session)  # type: ignore[arg-type]
+    release = install.latest_release(
+        session,  # type: ignore[arg-type]
+        platform_name="win32",
+        machine="amd64",
+    )
 
     assert release.version == "2.1.7"
     assert release.archive_name == "syncthing-windows-amd64-v2.1.7.zip"
@@ -545,6 +549,8 @@ def test_download_latest_verifies_and_installs(tmp_path: Path) -> None:
     target = install.download_latest_syncthing(
         tmp_path / "managed",
         session=session,  # type: ignore[arg-type]
+        platform_name="win32",
+        machine="amd64",
     )
 
     assert target.read_bytes() == b"downloaded"

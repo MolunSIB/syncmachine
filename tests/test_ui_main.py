@@ -305,7 +305,10 @@ def test_remove_folder(
     qtbot.waitUntil(lambda: env.config.get_folder(FOLDER_ID) is None, timeout=5000)
     assert env.client.removed == [FOLDER_ID]
     qtbot.waitUntil(lambda: env.window.table.rowCount() == 0, timeout=5000)
-    assert "удалена" in env.window.status_label.text()
+    qtbot.waitUntil(
+        lambda: "удалена" in env.window.status_label.text(),
+        timeout=5000,
+    )
 
 
 def test_remove_folder_cancelled(
@@ -423,7 +426,10 @@ def test_run_action(
     env.window.run_action_button.click()
 
     qtbot.waitUntil(lambda: env.plugin.actions_run == [FOLDER_ID], timeout=5000)
-    assert "сделано" in env.window.status_label.text()
+    qtbot.waitUntil(
+        lambda: "сделано" in env.window.status_label.text(),
+        timeout=5000,
+    )
 
 
 def test_run_action_blocked_by_checks(
@@ -458,7 +464,10 @@ def test_scan_folder(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
     env.window.scan_button.click()
 
     qtbot.waitUntil(lambda: env.client.scanned == [FOLDER_ID], timeout=5000)
-    assert env.window.status_label.text() == "Пересканирование запущено."
+    qtbot.waitUntil(
+        lambda: env.window.status_label.text() == "Пересканирование запущено.",
+        timeout=5000,
+    )
 
 
 def test_log_receives_records(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
