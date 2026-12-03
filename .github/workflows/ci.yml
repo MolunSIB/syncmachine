@@ -44,7 +44,7 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Run tests
-        run: python -m pytest -v
+        run: python -m pytest -q
 
       - name: Check lint
         run: python -m ruff check .
