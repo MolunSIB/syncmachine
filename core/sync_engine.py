@@ -349,7 +349,7 @@ class SyncthingClient:
         path: str,
         *,
         params: Mapping[str, str] | None = None,
-        json_body: object | None = None,
+        json_body: dict[str, Any] | None = None,
         allow_not_found: bool = False,
     ) -> Any:
         url = f"{self._base_url}{path}"
