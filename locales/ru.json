@@ -147,6 +147,8 @@
     "log.folder.reconcile_failed": "Папка {folder_id} не согласована: {error}",
     "log.folder.meta_published": "Метаданные папки {folder_id} обновлены",
     "log.folder.meta_corrupt": "Метаданные папки {folder_id} повреждены, будут перезаписаны: {error}",
+    "log.folder.override": "Локальные изменения папки {folder_id} отправлены",
+    "log.folder.revert": "Локальные изменения папки {folder_id} отменены",
     "log.locale.unknown": "Неизвестный язык {locale}, используется {fallback}",
     "log.theme.unknown": "Неизвестная тема {theme}, используется тема по умолчанию",
     "log.window.geometry_invalid": "Сохранённая геометрия окна некорректна и будет сброшена",

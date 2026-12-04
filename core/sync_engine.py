@@ -153,6 +153,10 @@ class FolderStatus:
     global_bytes: int
     errors: int = 0
     error_message: str | None = None
+    need_files: int = 0
+    need_deletes: int = 0
+    receive_only_changed_files: int = 0
+    receive_only_changed_bytes: int = 0
 
     def app_state(self) -> SyncState:
         """Переводит состояние Syncthing в статус приложения."""
@@ -160,9 +164,13 @@ class FolderStatus:
             return SyncState.ERROR
         if self.state in _ACTIVE_STATES:
             return SyncState.SYNCING
-        if self.need_bytes > 0:
+        if self.has_pending_changes() or self.need_bytes > 0:
             return SyncState.OUT_OF_SYNC
         return SyncState.UP_TO_DATE
+
+    def has_pending_changes(self) -> bool:
+        """Есть ли локальные или удалённые изменения, ждущие решения."""
+        return self.receive_only_changed_files > 0 or self.need_files > 0 or self.need_deletes > 0
 
 
 class SyncthingClient:
@@ -318,6 +326,10 @@ class SyncthingClient:
             global_bytes=_as_int(data.get("globalBytes")),
             errors=_as_int(data.get("errors")),
             error_message=error_message,
+            need_files=_as_int(data.get("needFiles")),
+            need_deletes=_as_int(data.get("needDeletes")),
+            receive_only_changed_files=_as_int(data.get("receiveOnlyChangedFiles")),
+            receive_only_changed_bytes=_as_int(data.get("receiveOnlyChangedBytes")),
         )
 
     def connections(self) -> dict[str, bool]:
@@ -342,6 +354,16 @@ class SyncthingClient:
         """Просит Syncthing пересканировать папку."""
         _validate_folder_id(folder_id)
         self._request("POST", "/rest/db/scan", params={"folder": folder_id})
+
+    def override_folder(self, folder_id: str) -> None:
+        """Отправляет локальные изменения папки ``sendonly`` другим пирам."""
+        _validate_folder_id(folder_id)
+        self._request("POST", "/rest/db/override", params={"folder": folder_id})
+
+    def revert_folder(self, folder_id: str) -> None:
+        """Отменяет локальные изменения папки ``receiveonly``."""
+        _validate_folder_id(folder_id)
+        self._request("POST", "/rest/db/revert", params={"folder": folder_id})
 
     def _request(
         self,

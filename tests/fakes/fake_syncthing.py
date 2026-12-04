@@ -95,7 +95,11 @@ class FakeSyncthing:
             return FakeResponse(200, state)
         if method == "GET" and path == "/rest/system/connections":
             return FakeResponse(200, {"connections": self.connections})
-        if method == "POST" and path == "/rest/db/scan":
+        if method == "POST" and path in (
+            "/rest/db/scan",
+            "/rest/db/override",
+            "/rest/db/revert",
+        ):
             return FakeResponse(200, {})
         return FakeResponse(404, {"error": "not found"})
 

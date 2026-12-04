@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from core.config import FolderConfig
+from core.config import FolderConfig, FolderMode
 from core.errors import ConfigError, SyncEngineError, SyncMachineError, TrustError
 from core.folder_service import FolderService
 from core.identity import generate_identity
@@ -35,6 +35,8 @@ class FakeSyncthing:
         self.devices: dict[str, str] = {}
         self.folders: dict[str, tuple[str, str, FolderType, tuple[str, ...]]] = {}
         self.removed: list[str] = []
+        self.overridden: list[str] = []
+        self.reverted: list[str] = []
         self.error = error
 
     def my_device_id(self) -> str:
@@ -67,6 +69,14 @@ class FakeSyncthing:
 
     def scan_folder(self, folder_id: str) -> None:
         return None
+
+    def override_folder(self, folder_id: str) -> None:
+        self._check()
+        self.overridden.append(folder_id)
+
+    def revert_folder(self, folder_id: str) -> None:
+        self._check()
+        self.reverted.append(folder_id)
 
     def _check(self) -> None:
         if self.error is not None:
@@ -168,6 +178,55 @@ def test_apply_folder_creates_syncmeta_folder(tmp_path: Path) -> None:
     assert path == str(service.syncmeta_root)
     assert folder_type is FolderType.SEND_RECEIVE
     assert devices == (DEVICE_A,)
+
+
+@pytest.mark.parametrize(
+    ("mode", "folder_type"),
+    [
+        (FolderMode.SEND_RECEIVE, FolderType.SEND_RECEIVE),
+        (FolderMode.SEND_ONLY, FolderType.SEND_ONLY),
+        (FolderMode.RECEIVE_ONLY, FolderType.RECEIVE_ONLY),
+    ],
+)
+def test_apply_folder_maps_mode_to_syncthing(
+    tmp_path: Path,
+    mode: FolderMode,
+    folder_type: FolderType,
+) -> None:
+    """Режим папки превращается в тип Syncthing, а _syncmeta остаётся общей."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    trusted = make_peer(store, "PC-A", DEVICE_A)
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client)
+    folder = make_folder(tmp_path, peers=(trusted.login,))
+    folder.mode = mode
+
+    service.apply_folder(folder)
+
+    assert client.folders[FOLDER_ID][2] is folder_type
+    assert client.folders[SYNCMETA_FOLDER_ID][2] is FolderType.SEND_RECEIVE
+
+
+def test_override_folder_rescans(tmp_path: Path) -> None:
+    """Отправка изменений вызывает override и перескан."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client)
+
+    service.override_folder(FOLDER_ID)
+
+    assert client.overridden == [FOLDER_ID]
+
+
+def test_revert_folder_rescans(tmp_path: Path) -> None:
+    """Отмена изменений вызывает revert и перескан."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client)
+
+    service.revert_folder(FOLDER_ID)
+
+    assert client.reverted == [FOLDER_ID]
 
 
 def test_apply_folder_unknown_peer(tmp_path: Path) -> None:

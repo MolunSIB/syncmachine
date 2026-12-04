@@ -258,3 +258,43 @@ def test_scan_folder(client: SyncthingClient, fake: FakeSyncthing) -> None:
     assert last["method"] == "POST"
     assert last["path"] == "/rest/db/scan"
     assert last["query"]["folder"] == [FOLDER_ID]
+
+
+def test_override_and_revert(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Отправка и отмена изменений используют свои эндпоинты."""
+    client.override_folder(FOLDER_ID)
+    client.revert_folder(FOLDER_ID)
+
+    calls = [(item["method"], item["path"]) for item in fake.requests]
+    assert ("POST", "/rest/db/override") in calls
+    assert ("POST", "/rest/db/revert") in calls
+
+
+def test_receive_only_changes_make_out_of_sync(
+    client: SyncthingClient,
+    fake: FakeSyncthing,
+) -> None:
+    """Локальные изменения в receiveonly считаются расхождением."""
+    fake.folders[FOLDER_ID] = {"id": FOLDER_ID, "path": "D:/mc", "devices": []}
+    fake.folder_states[FOLDER_ID] = {"state": "idle", "receiveOnlyChangedFiles": 2}
+
+    status = client.folder_status(FOLDER_ID)
+
+    assert status.receive_only_changed_files == 2
+    assert status.has_pending_changes() is True
+    assert status.app_state() is SyncState.OUT_OF_SYNC
+
+
+def test_send_only_need_files_make_out_of_sync(
+    client: SyncthingClient,
+    fake: FakeSyncthing,
+) -> None:
+    """Непринятые изменения sendonly видны как расхождение."""
+    fake.folders[FOLDER_ID] = {"id": FOLDER_ID, "path": "D:/mc", "devices": []}
+    fake.folder_states[FOLDER_ID] = {"state": "idle", "needFiles": 3, "needBytes": 0}
+
+    status = client.folder_status(FOLDER_ID)
+
+    assert status.need_files == 3
+    assert status.has_pending_changes() is True
+    assert status.app_state() is SyncState.OUT_OF_SYNC

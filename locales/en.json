@@ -147,6 +147,8 @@
     "log.folder.reconcile_failed": "Folder {folder_id} was not reconciled: {error}",
     "log.folder.meta_published": "Metadata for folder {folder_id} updated",
     "log.folder.meta_corrupt": "Metadata for folder {folder_id} is corrupt and will be rewritten: {error}",
+    "log.folder.override": "Local changes in folder {folder_id} sent",
+    "log.folder.revert": "Local changes in folder {folder_id} reverted",
     "log.locale.unknown": "Unknown language {locale}, using {fallback}",
     "log.theme.unknown": "Unknown theme {theme}, using the default theme",
     "log.window.geometry_invalid": "The saved window geometry is invalid and will be reset",

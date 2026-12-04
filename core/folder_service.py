@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Protocol
 
 from core import paths
-from core.config import FolderConfig
+from core.config import FolderConfig, FolderMode
 from core.errors import SyncMachineError, SyncMetaError, TrustError
 from core.i18n import tr
 from core.identity import Identity
@@ -59,6 +59,12 @@ class SyncthingApi(Protocol):
 
     def scan_folder(self, folder_id: str) -> None:
         """Просит Syncthing пересканировать папку."""
+
+    def override_folder(self, folder_id: str) -> None:
+        """Отправляет локальные изменения папки ``sendonly``."""
+
+    def revert_folder(self, folder_id: str) -> None:
+        """Отменяет локальные изменения папки ``receiveonly``."""
 
 
 class FolderService:
@@ -180,9 +186,21 @@ class FolderService:
             folder.folder_id,
             folder.label,
             folder.path,
-            FolderType.SEND_RECEIVE,
+            folder_type_for(folder.mode),
             tuple(device_ids),
         )
+
+    def override_folder(self, folder_id: str) -> None:
+        """Применяет локальные изменения ``sendonly`` и пересканирует папку."""
+        self._syncthing.override_folder(folder_id)
+        self._syncthing.scan_folder(folder_id)
+        logger.info(tr("log.folder.override", folder_id=folder_id))
+
+    def revert_folder(self, folder_id: str) -> None:
+        """Отменяет локальные изменения ``receiveonly`` и пересканирует папку."""
+        self._syncthing.revert_folder(folder_id)
+        self._syncthing.scan_folder(folder_id)
+        logger.info(tr("log.folder.revert", folder_id=folder_id))
 
     def _meta_matches(self, folder_id: str, meta: FolderMeta) -> bool:
         try:
@@ -210,3 +228,8 @@ class FolderService:
         if not peer.syncthing_device_id:
             raise TrustError(tr("error.folder.peer_no_device", login=peer.login))
         return peer.syncthing_device_id
+
+
+def folder_type_for(mode: FolderMode) -> FolderType:
+    """Переводит локальный режим папки в тип Syncthing."""
+    return FolderType(FolderMode(mode).value)
