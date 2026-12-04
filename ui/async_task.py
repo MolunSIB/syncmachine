@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -51,6 +52,11 @@ class Task(QRunnable):
             self.signals.finished.emit(result)
 
 
+# Завершённые задачи удерживает главный поток: последнюю ссылку на задачу
+# может отпустить рабочий поток, а удалять объекты Qt оттуда нельзя.
+_RETAINED_TASKS: deque[Task] = deque(maxlen=64)
+
+
 class _TaskBridge(QObject):
     """Приёмник сигналов задачи; живёт не дольше запуска."""
 
@@ -61,7 +67,9 @@ class _TaskBridge(QObject):
         on_success: SuccessCallback | None,
         on_error: ErrorCallback | None,
     ) -> None:
-        super().__init__(runner)
+        # Не привязываем к TaskRunner: отложенное удаление дочернего объекта
+        # при уничтожении запуска приводило к падению в processEvents.
+        super().__init__()
         self._runner = runner
         self._task = task
         self._on_success = on_success
@@ -116,3 +124,4 @@ class TaskRunner(QObject):
     def _forget(self, task: Task, bridge: _TaskBridge) -> None:
         self._tasks.discard(task)
         self._bridges.discard(bridge)
+        _RETAINED_TASKS.append(task)
