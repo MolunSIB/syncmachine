@@ -1,0 +1,454 @@
+# SyncMachine
+
+[Русская версия](README.md)
+
+A universal folder synchronizer for multiple computers. Files are transferred by
+**Syncthing**, while the application manages folders, peers, trust and
+extensions. Minecraft is the first plugin, not part of the core.
+
+> Status: **step 15 of 15** — the Windows `.exe` and Linux `tar.gz` are ready;
+> the first-run wizard chooses directories and how Syncthing is installed, and
+> the application starts and stops managed Syncthing by itself.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Layout](#layout)
+- [Roadmap](#roadmap)
+- [How Syncthing works](#how-syncthing-works)
+- [Roles](#roles)
+- [Porthole](#porthole)
+- [Custom plugins](#custom-plugins)
+- [Architecture decisions](#architecture-decisions)
+- [Windows build](#windows-build)
+- [Linux build](#linux-build)
+
+## Requirements
+
+- Python 3.11+ to run from source
+- Windows 10/11 x64 is the primary platform; Linux x86_64/arm64 is secondary
+- Syncthing is optional at install time: the wizard can use a bundled copy, an
+  existing executable, or download the latest release from GitHub
+
+## Quick start
+
+```powershell
+python -m pip install -r requirements.txt
+python main.py
+python -m pytest -q
+python -m ruff check .
+```
+
+To skip the wizard, set `SYNCMACHINE_HOME`: the application will keep its data
+in that directory (portable mode and tests).
+
+## Layout
+
+```
+main.py          entry point
+core/            core: identity, peers, config, Syncthing, plugins, metadata
+locales/         UI messages: ru.json and en.json
+plugins/         extensions; plugins/minecraft is the required example
+assets/          application icon
+licenses/        license texts and third-party notices
+packaging/       .desktop file and Linux install script
+tools/           exe and tar.gz builds, Syncthing download, plugin zip signing
+ui/              PySide6 user interface
+tests/           pytest; tests/fakes contain a fake Syncthing API and package factory
+SyncMachine.spec PyInstaller: a single file with bundled Syncthing
+vendor/          Syncthing is downloaded before a build and is not in git
+```
+
+## Roadmap
+
+| Step | Content | Status |
+| --- | --- | --- |
+| 1 | Project skeleton, dependencies, smoke test | done |
+| 2 | `core/identity.py`, `paths`, `security`, `logging` + tests | done |
+| 3 | `core/peer_store.py`, `core/jsonio.py` + tests | done |
+| 4 | `core/config.py` + tests | done |
+| 5 | `core/manifest.py` + tests | done |
+| 6 | `core/sync_engine.py` + tests | done |
+| 6a | Message localization (`ru`/`en`) | done |
+| 7 | `core/plugin_base.py`, `core/plugin_registry.py` + tests | done |
+| 7a | Locale discovery, English fallback, UI keys | done |
+| 8 | `core/checks.py` + tests | done |
+| 9 | `core/sync_meta.py` + tests | done |
+| 10 | `plugins/minecraft/` + tests | done |
+| 11 | Settings and peer dialogs, notifications + tests | done |
+| 12 | Folder dialog with plugin fields + tests | done |
+| 13 | Main window + tests | done |
+| 14 | `main.py` and wiring the layers + tests | done |
+| 14a-1 | Side navigation, themes, slide-out settings, QOL + tests | done |
+| 14a-2 | Plugin manager: enable, disable, install from zip | done |
+| 14b | Windows `.exe`, first-run wizard, Syncthing management | done |
+| 14c | Linux build | done |
+| 15 | README: Syncthing, Porthole, roles, custom plugins | done |
+
+## How Syncthing works
+
+SyncMachine does not transfer files itself. The transport is **Syncthing**, and
+the application manages its configuration, processes and folder metadata.
+
+### Startup and configuration
+
+The first run shows a wizard that chooses the data directory, the plugins
+directory and how Syncthing is installed:
+
+- the bundled copy from the distribution;
+- an existing `syncthing.exe`;
+- a GitHub release download verified by SHA-256 against the signed
+  `sha256sum.txt.asc`.
+
+The Syncthing version is pinned in `tools/fetch_syncthing.py` (2.1.7), so builds
+are reproducible. The configuration is created with
+`syncthing generate --home=<directory>`; the GUI address and API key are read
+from `config.xml`. The process runs with `--no-browser` and stops together with
+the application. All communication goes through the local REST API, so there is
+no need to open the Syncthing web UI manually.
+
+### Devices and invitations
+
+Every node has its own device ID. Pairing starts with an `SM1.…` invite code that
+contains the device ID, login, public key and computer name. The login is derived
+as `SHA-256(public_key)[:16]`, so the code cannot be forged without the private
+key. A peer is added to Syncthing only after explicit trust; pending and rejected
+devices are visible in the UI but do not take part in synchronization.
+
+### Folders and metadata
+
+A logical folder is identified by a `folder_id` (UUID), not by a path: the path
+is local to each machine and is never synchronized. Every logical folder becomes
+a separate Syncthing folder shared with all trusted peers.
+
+The service folder `_syncmeta` lives in the data directory and has the
+`sendreceive` type. It stores one file per peer:
+
+```
+_syncmeta/peers/<login>/folders/<folder_id>.json
+```
+
+The file contains the version, `folder_id`, owner login, timestamp and plugin
+sections. Local paths (`java_path`, `porthole_path` and similar) never go there.
+Different metadata versions do not create `sync-conflict` copies: differences
+are shown in the UI and resolved explicitly.
+
+## Roles
+
+### Minecraft folder roles
+
+The Minecraft plugin has two roles:
+
+- **host** — the machine runs the server. Only it can start, stop and restart
+  the server, and the Java, files, `server.properties` and port checks are
+  actually performed.
+- **receiver** — the machine only receives the world. Server actions are
+  unavailable and host checks are skipped.
+
+The role is stored in the folder settings and shared with other peers through
+`_syncmeta`. Local paths and machine-specific settings stay local.
+
+User folders in Syncthing are currently created with the `sendreceive` type, and
+so is `_syncmeta`. The `host`/`receiver` restriction is enforced by the plugin,
+not by the Syncthing folder type.
+
+### Peer statuses
+
+- **pending** — the peer is known but trust has not been granted yet;
+- **trusted** — the peer may join folders and receive metadata;
+- **rejected** — the peer is rejected and unused.
+
+Changing the key or reinstalling produces a new login and a new peer: trust is
+never transferred automatically by computer name.
+
+## Porthole
+
+Porthole is an external utility that exposes a Minecraft server to the internet.
+SyncMachine does not include, download or synchronize it. The folder settings
+can point to the local executable (`porthole_path`); the path stays local to each
+machine and never goes into `_syncmeta`.
+
+The application is responsible for world files and starting the server, while
+port forwarding is configured separately. Leave the field empty if Porthole is
+not needed.
+
+## Custom plugins
+
+The core knows nothing about specific games. Everything game-specific lives in
+`plugins/<id>/`, and Minecraft in `plugins/minecraft` is a working example.
+
+### Directory and loading
+
+```
+plugins/<plugin_id>/
+    plugin.py      entry point
+    ...            plugin modules and resources
+```
+
+The loader skips directories whose names start with `.` or `_`. `plugin.py` must
+provide either a `PLUGIN` object or a `create_plugin()` function that returns a
+`FolderPlugin` instance. The module is loaded as a package, so internal imports
+use `from .checks import ...`.
+
+The plugin directory is selected in this order:
+
+1. the `SYNCMACHINE_PLUGINS` environment variable;
+2. `plugins/` next to the executable of a built application;
+3. the bundled `plugins/` next to the package.
+
+Disabled plugins live in `plugins/_disabled`, verified packages in
+`plugins/_quarantine`, and backups of previous versions in `plugins/_backup`.
+
+### Minimal plugin
+
+```python
+from collections.abc import Sequence
+
+from core.i18n import tr
+from core.plugin_base import FieldKind, FieldSpec, FolderPlugin
+
+
+class MyGamePlugin(FolderPlugin):
+    plugin_id = "my_game"
+    title = "My Game"
+
+    def folder_schema(self) -> Sequence[FieldSpec]:
+        return (
+            FieldSpec(
+                "save_dir",
+                tr("plugin.my_game.field.save_dir.title"),
+                kind=FieldKind.PATH,
+                hint=tr("plugin.my_game.field.save_dir.hint"),
+            ),
+        )
+
+
+PLUGIN = MyGamePlugin()
+```
+
+The plugin ID matches `^[a-z][a-z0-9_]{1,31}$`; field, check and action keys
+match `^[a-z][a-z0-9_]{0,31}$`. Importing the module must stay quick: it happens
+during application startup.
+
+### What a plugin can do
+
+| Method | Purpose |
+| --- | --- |
+| `folder_schema()` | required: settings fields shown in the folder dialog |
+| `default_excludes()` | glob patterns excluded from the manifest (`logs/*`, `session.lock`) |
+| `register_checks()` | pre-action checks; return `CheckResult(ok, message)` |
+| `register_actions()` | action buttons; return journal text or `None` |
+| `validate_settings()` | extra validation after type checking |
+| `serialize_meta()` / `deserialize_meta()` | what goes into `_syncmeta` and how it is validated |
+| `on_folder_added()` / `on_folder_removed()` | react to configuration changes |
+
+`PluginContext` provides `folder_id`, `folder_path`, `folder_settings` and
+`app_settings`. All checks run in sequence, and an exception inside a check is
+treated as a failed check rather than an application crash. Actions that require
+successful checks call `require_checks()`.
+
+Local paths and machine-specific settings must not go into `serialize_meta()`,
+otherwise they would be sent to other peers and be wrong there.
+
+### Localization
+
+All plugin strings shown to users go through `core.i18n.tr`, and the keys are
+added to `locales/ru.json` and `locales/en.json`. If a plugin ships its own
+catalog, it may select the language with `get_locale()` and return an already
+translated string — the UI accepts plain strings.
+
+### Packaging and installation
+
+```powershell
+python tools/pack_plugin.py plugins/my_game --version 1.0.0
+```
+
+`pack_plugin.py` builds a zip with `plugin.json`: the package schema, API
+version, entry point and SHA-256 of every file. The Ed25519 signature is created
+with `%USERPROFILE%\.syncmachine\plugin_signing.key`; `--unsigned` produces an
+unsigned package for local development.
+
+Installation happens in “Plugins” → “Install from ZIP”. The package is verified,
+unpacked into quarantine and activated only manually. An unsigned package
+requires explicit confirmation, and the publisher is remembered by key
+fingerprint (TOFU). The previous version is kept in `_backup` during an update.
+
+## Architecture decisions
+
+1. **Self-certifying login.** `login = SHA-256(public_key)[:16]`. Any peer can
+   verify that the login matches the key, so identity spoofing is impossible.
+   The MAC address is not used at all: it is not needed to derive the login, and
+   reading it would leak hardware details.
+2. **One metadata file per peer.** `_syncmeta/peers/<login>/folders/<folder_id>.json`.
+   Syncthing does not create `sync-conflict` copies; version differences are
+   resolved in the UI. The file contains the version, `folder_id`, owner login,
+   timestamp and plugin sections; the local folder path is not synchronized.
+3. **A logical folder is a `folder_id` (UUID), not a path.** The path is local to
+   each machine and is not synchronized.
+4. **Pairing via an invite code** (`device_id` + `login` + `public_key` +
+   `hostname`). Syncthing does not transfer arbitrary metadata, so peers are
+   introduced through an explicit code exchange.
+5. **Plugins are signed zip packages** with `plugin.json` (version,
+   `api_version`, file hashes). Acceptance: signature and trust verification →
+   quarantine → manual activation.
+6. **The folder manifest** is built with excludes supplied by the plugin
+   (`session.lock`, `logs/`, `crash-reports/` for Minecraft) and cached by
+   `(size, mtime)`; hashing happens only while the server is stopped.
+7. **Plugin roles and folder type.** Minecraft distinguishes `host` (manages the
+   server) and `receiver` (only receives the world). User folders in Syncthing
+   are created as `sendreceive`, and so is `_syncmeta`; the role restrictions are
+   enforced by the plugin.
+8. **Data isolation.** `SYNCMACHINE_HOME` overrides the data directory and is used
+   by tests.
+9. **Changing the key means a new peer.** The login is derived from the key, so a
+   reinstall produces a new login. The application shows the computer name so the
+   user can recognize the machine, but trust and access are granted again:
+   trust is never transferred automatically by hostname because it is too easy to
+   spoof.
+10. **Localization.** User-facing messages are not stored in code: the code refers
+    to keys and the texts live in `locales/<lang>.json`. Catalogs are discovered
+    automatically; missing keys fall back to English. The language is set through
+    `SYNCMACHINE_LANG` (default `ru`), and UI keys start with `ui.`.
+11. **Checks before actions.** A plugin declares checks; the core runs all of them
+    in sequence without stopping at the first failure so the UI can show the full
+    picture. An exception inside a check counts as a failure, not an application
+    crash; `require_checks` blocks an action on any failure.
+12. **The Minecraft port is read from the server folder.** The plugin takes
+    `server-port` from `server.properties`, which the server itself creates; the
+    `port` setting is only a fallback while the file does not exist. Local paths
+    (`java_path`, `porthole_path`) are not synchronized.
+13. **The server may start through a script.** When `start_script` is set
+    (`.bat`, `.cmd` or `.sh`), the plugin runs it instead of `java -jar`; the
+    script must be inside the server folder. Stopping sends `stop` to stdin, and
+    a hung process is terminated together with its children.
+14. **Plugins are found after packaging too.** `SYNCMACHINE_PLUGINS` sets the
+    directory explicitly; a built application first looks for `plugins/` next to
+    the executable (so they can be updated without rebuilding) and otherwise uses
+    the bundled copy.
+15. **Long operations stay off the main thread.** Syncthing checks, device ID
+    retrieval and peer store writes go through `QThreadPool`; the result or error
+    comes back through a signal. Core errors are already localized, and unexpected
+    exceptions are shown as a separate message.
+16. **The invite code is self-contained.** `SM1.` + base64url(JSON) contains the
+    device ID, login, public key and computer name. When parsing, the login is
+    verified against the key, so identity cannot be replaced inside the code.
+17. **The UI language is stored in the config.** The `locale` field is optional;
+    `SYNCMACHINE_LANG` still overrides the language at startup. The selection is
+    applied after a restart so open windows do not have to be rebuilt.
+18. **Folder fields are built from the plugin schema.** The dialog reads the
+    selected plugin's `folder_schema()` and creates `TEXT`, `PATH`, `INTEGER` and
+    `BOOLEAN` fields with hints and defaults. Settings of a disabled plugin do not
+    get into a folder, and entered values are preserved when it is enabled again.
+19. **Only trusted peers can be selected.** Pending and rejected peers are shown
+    with their status but cannot be selected: trust is granted separately in the
+    peer dialog.
+20. **A folder is applied by a service, not by the window.**
+    `core/folder_service.py` registers devices, creates the Syncthing folder,
+    serializes plugin settings and writes
+    `_syncmeta/peers/<login>/folders/<folder_id>.json`. The caller saves the
+    configuration, so the order of steps is visible in one place.
+21. **The `_syncmeta` service folder is created explicitly.** It is connected in
+    Syncthing with all trusted peers and the `sendreceive` type; peers without a
+    device ID are skipped so one bad record cannot break metadata publishing.
+22. **The main window never blocks.** Syncthing status is refreshed by a timer and
+    by a button; saving and removing folders, checks and plugin actions run in
+    `QThreadPool`. The log is subscribed to standard `logging` through a signal
+    and keeps the last 500 lines.
+23. **The entry point assembles the layers in order.** `build_app()` creates the
+    data directory, configures logging, reads or creates the config and identity,
+    loads peers and plugins, and then builds the main window. Plugin loading errors
+    are shown as notifications and do not stop the application.
+24. **The language is chosen at startup.** `SYNCMACHINE_LANG` takes precedence over
+    `locale` from the config; an unknown code is replaced with the default
+    language and written to the log.
+25. **The configuration is reconciled at startup.** After the window is shown,
+    devices and folders are restored in Syncthing in the background and missing
+    metadata is published. Matching files are not overwritten, corrupted ones are
+    replaced, and one folder's error does not stop the others.
+26. **Appearance is separated from widgets.** Palettes and QSS are built in
+    `ui/theme.py`; system, light, dark, OLED, sand, olive and high-contrast themes
+    are available, along with a custom accent and a color-blind mode. The theme,
+    accent, window geometry and last section are stored in the config.
+27. **Settings are one form with two presentations.** `ui/settings_form.py` is used
+    both in a separate window and in the right slide-out panel. The main window has
+    side navigation, search, folder filtering and sorting, a context menu,
+    keyboard shortcuts, a Syncthing indicator, log filtering and notifications
+    with error text copying.
+28. **A plugin package is verified before code is loaded.** `plugin.json` contains
+    the format and API version, the entry point and the SHA-256 of every file; an
+    optional Ed25519 signature confirms the publisher. The archive is unpacked
+    manually: `..`, absolute paths, symbolic links, duplicates and size-limit
+    violations are rejected. A verified package goes to `plugins/_quarantine` and
+    is activated only by an explicit user action; the previous version is kept in
+    `_backup`. Publisher trust is remembered by key fingerprint (TOFU), and
+    unsigned packages are allowed by a separate setting after confirmation.
+    `tools/pack_plugin.py` creates the key and signs the archive in one command.
+29. **Directories are chosen on first run.** The
+    `%APPDATA%\SyncMachine\bootstrap.json` pointer stores the data, plugins and
+    Syncthing directories. Data contains the config, identity, logs and
+    `_syncmeta`; plugins and Syncthing are kept separately. The pointer is not
+    synchronized. `SYNCMACHINE_HOME` enables portable mode and skips the wizard.
+30. **Syncthing is managed by the application.** On first run the wizard copies
+    the bundled copy, uses the selected executable or downloads a release from
+    GitHub. The download is verified by SHA-256 from the signed
+    `sha256sum.txt.asc`. The configuration is created with `syncthing generate`
+    in a separate directory, the GUI address and API key are read from
+    `config.xml`, and the process runs with `--no-browser` and stops with the
+    application.
+31. **Releases are reproducible.** The Syncthing version is pinned in
+    `tools/fetch_syncthing.py` (2.1.7), the application is built by PyInstaller
+    from `SyncMachine.spec`, and the Minecraft plugin is packaged as a separate
+    signed zip. `tools/build_release.py` prepares the application for the current
+    platform, the plugin, licenses and `SHA256SUMS.txt`.
+
+## Windows build
+
+```powershell
+python tools/make_icon.py
+python tools/fetch_syncthing.py
+python tools/build_windows.py
+python tools/build_release.py --skip-build
+```
+
+`build_windows.py` produces `dist/SyncMachine-<version>-win-x64.exe`; Syncthing is
+downloaded automatically when needed. `build_release.py` adds the signed
+`SyncMachine-Minecraft-plugin-1.0.0.zip`, license texts and `SHA256SUMS.txt`. The
+default plugin signing key is stored in
+`%USERPROFILE%\.syncmachine\plugin_signing.key`; keep it between releases,
+otherwise the publisher will look new to users.
+
+The first launch of the exe shows the wizard: language, directories and the
+Syncthing source. The bundled option works without internet, the external option
+copies only the selected file, and the GitHub download verifies the checksum.
+Plugins are not embedded in the exe and are installed separately through the
+plugin manager.
+
+## Linux build
+
+```bash
+python tools/fetch_syncthing.py
+python tools/build_linux.py
+python tools/build_release.py --skip-build
+```
+
+`build_linux.py` builds a one-file application and packages it as
+`dist/SyncMachine-<version>-linux-<arch>.tar.gz` together with
+`SyncMachine.desktop`, `install.sh`, the icon and license texts. The architecture
+is detected automatically: `x64` for x86_64 and `arm64` for aarch64. Syncthing is
+downloaded for the current platform and verified against the signed checksum
+list.
+
+Unpack and install without root:
+
+```bash
+tar -xzf SyncMachine-0.1.0-linux-x64.tar.gz
+cd SyncMachine-0.1.0-linux-x64
+./install.sh
+```
+
+The script copies the application and `.desktop` file into `~/.local` (the
+directory can be changed with `PREFIX`). Removal is handled by
+`~/.local/share/syncmachine/uninstall.sh`. The build is also checked in GitHub
+Actions on `ubuntu-latest`; the workflow runs tests, `ruff`, `mypy` and publishes
+the Linux artifact.
