@@ -6,9 +6,10 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **step 15 of 15** — the Windows `.exe` and Linux `tar.gz` are ready;
+> Status: **version 0.1.1** — the Windows `.exe` and Linux `tar.gz` are ready;
 > the first-run wizard chooses directories and how Syncthing is installed, and
-> the application starts and stops managed Syncthing by itself.
+> the application starts and stops managed Syncthing by itself. Folders now have
+> local “two-way”, “send only” and “receive only” modes.
 
 ## Contents
 
@@ -85,6 +86,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 14b | Windows `.exe`, first-run wizard, Syncthing management | done |
 | 14c | Linux build | done |
 | 15 | README: Syncthing, Porthole, roles, custom plugins | done |
+| 16 | Local folder modes (`0.1.1`) | done |
 
 ## How Syncthing works
 
@@ -134,6 +136,21 @@ sections. Local paths (`java_path`, `porthole_path` and similar) never go there.
 Different metadata versions do not create `sync-conflict` copies: differences
 are shown in the UI and resolved explicitly.
 
+### Folder modes
+
+The mode is chosen for each folder on each device separately and never goes into
+`_syncmeta`: it describes the direction of exchange, not the content.
+
+- **Two-way** (`sendreceive`) — ordinary synchronization in both directions.
+- **Send only** (`sendonly`) — useful for the main computer: local changes go to
+  other devices, but their edits are not accepted. The “Send local changes”
+  action publishes what has accumulated.
+- **Receive only** (`receiveonly`) — suitable for a backup: local edits do not go
+  to other devices, and “Revert local changes” restores the version from them.
+
+Pending changes are visible in the folder status. The `_syncmeta` service folder
+always stays two-way, otherwise metadata would stop converging between peers.
+
 ## Roles
 
 ### Minecraft folder roles
@@ -149,9 +166,10 @@ The Minecraft plugin has two roles:
 The role is stored in the folder settings and shared with other peers through
 `_syncmeta`. Local paths and machine-specific settings stay local.
 
-User folders in Syncthing are currently created with the `sendreceive` type, and
-so is `_syncmeta`. The `host`/`receiver` restriction is enforced by the plugin,
-not by the Syncthing folder type.
+A user folder gets its Syncthing type from its local mode (`sendreceive`,
+`sendonly` or `receiveonly`), while `_syncmeta` always stays `sendreceive`. The
+`host`/`receiver` restriction is enforced by the plugin, not by the Syncthing
+folder type.
 
 ### Peer statuses
 
@@ -295,10 +313,11 @@ fingerprint (TOFU). The previous version is kept in `_backup` during an update.
 6. **The folder manifest** is built with excludes supplied by the plugin
    (`session.lock`, `logs/`, `crash-reports/` for Minecraft) and cached by
    `(size, mtime)`; hashing happens only while the server is stopped.
-7. **Plugin roles and folder type.** Minecraft distinguishes `host` (manages the
-   server) and `receiver` (only receives the world). User folders in Syncthing
-   are created as `sendreceive`, and so is `_syncmeta`; the role restrictions are
-   enforced by the plugin.
+7. **Plugin roles and folder mode.** Minecraft distinguishes `host` (manages the
+   server) and `receiver` (only receives the world). A user folder gets its
+   Syncthing type from its local mode (`sendreceive`, `sendonly` or
+   `receiveonly`), while `_syncmeta` always stays `sendreceive`. The mode is not
+   synchronized, and the role restrictions are enforced by the plugin.
 8. **Data isolation.** `SYNCMACHINE_HOME` overrides the data directory and is used
    by tests.
 9. **Changing the key means a new peer.** The login is derived from the key, so a
@@ -335,7 +354,8 @@ fingerprint (TOFU). The previous version is kept in `_backup` during an update.
     verified against the key, so identity cannot be replaced inside the code.
 17. **The UI language is stored in the config.** The `locale` field is optional;
     `SYNCMACHINE_LANG` still overrides the language at startup. The selection is
-    applied after a restart so open windows do not have to be rebuilt.
+    applied immediately: the main window is rebuilt from the same data, keeping
+    the selected folder, filters and tabs.
 18. **Folder fields are built from the plugin schema.** The dialog reads the
     selected plugin's `folder_schema()` and creates `TEXT`, `PATH`, `INTEGER` and
     `BOOLEAN` fields with hints and defaults. Settings of a disabled plugin do not
@@ -359,9 +379,10 @@ fingerprint (TOFU). The previous version is kept in `_backup` during an update.
     data directory, configures logging, reads or creates the config and identity,
     loads peers and plugins, and then builds the main window. Plugin loading errors
     are shown as notifications and do not stop the application.
-24. **The language is chosen at startup.** `SYNCMACHINE_LANG` takes precedence over
-    `locale` from the config; an unknown code is replaced with the default
-    language and written to the log.
+24. **The language is chosen at startup and can change live.** `SYNCMACHINE_LANG`
+    takes precedence over `locale` from the config; an unknown code is replaced
+    with the default language and written to the log. Changing the language in
+    settings rebuilds the interface without restarting the application.
 25. **The configuration is reconciled at startup.** After the window is shown,
     devices and folders are restored in Syncthing in the background and missing
     metadata is published. Matching files are not overwritten, corrupted ones are
@@ -442,8 +463,8 @@ list.
 Unpack and install without root:
 
 ```bash
-tar -xzf SyncMachine-0.1.0-linux-x64.tar.gz
-cd SyncMachine-0.1.0-linux-x64
+tar -xzf SyncMachine-0.1.1-linux-x64.tar.gz
+cd SyncMachine-0.1.1-linux-x64
 ./install.sh
 ```
 

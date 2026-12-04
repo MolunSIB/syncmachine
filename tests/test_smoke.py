@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import core
+from core.version import APP_VERSION
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,7 +57,9 @@ EXPECTED_PATHS = [
 
 def test_version() -> None:
     """Версия ядра совпадает с версией проекта."""
-    assert core.__version__ == "0.1.0"
+    assert core.__version__ == APP_VERSION
+    data = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["version"] == APP_VERSION
 
 
 @pytest.mark.parametrize("module_name", MODULES)
