@@ -16,6 +16,7 @@
     "error.config.folder_id_invalid": "Некорректный folder_id «{folder_id}»: ожидаются 32 hex-символа.",
     "error.config.label_empty": "Имя папки не может быть пустым.",
     "error.config.path_not_absolute": "Путь папки должен быть абсолютным: {path}",
+    "error.config.folder_mode_invalid": "Некорректный режим папки: {mode}.",
     "error.config.peer_login_invalid": "Некорректный логин пира «{login}» в папке «{label}».",
     "error.config.peer_duplicate": "В папке «{label}» один и тот же пир указан дважды.",
     "error.config.plugin_id_invalid": "Некорректный идентификатор плагина «{plugin_id}».",

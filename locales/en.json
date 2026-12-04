@@ -16,6 +16,7 @@
     "error.config.folder_id_invalid": "Invalid folder_id “{folder_id}”: expected 32 hex characters.",
     "error.config.label_empty": "The folder name cannot be empty.",
     "error.config.path_not_absolute": "The folder path must be absolute: {path}",
+    "error.config.folder_mode_invalid": "Invalid folder mode: {mode}.",
     "error.config.peer_login_invalid": "Invalid peer login “{login}” in folder “{label}”.",
     "error.config.peer_duplicate": "The same peer is listed twice in folder “{label}”.",
     "error.config.plugin_id_invalid": "Invalid plugin identifier “{plugin_id}”.",

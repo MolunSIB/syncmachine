@@ -15,6 +15,7 @@ from core.config import (
     DEFAULT_THEME,
     AppConfig,
     FolderConfig,
+    FolderMode,
     SyncthingConfig,
     load_config,
     load_or_create_config,
@@ -118,8 +119,81 @@ def test_missing_version_rejected(tmp_path: Path) -> None:
 def test_newer_version_rejected(tmp_path: Path) -> None:
     """Конфиг от новой версии приложения не читается."""
     path = tmp_path / "config.json"
-    path.write_text(json.dumps({"version": 2, "folders": []}), encoding="utf-8")
+    path.write_text(json.dumps({"version": CONFIG_VERSION + 1, "folders": []}), encoding="utf-8")
     with pytest.raises(ConfigError, match="Неподдерживаемая версия"):
+        load_config(path)
+
+
+def test_old_version_is_migrated(tmp_path: Path) -> None:
+    """Конфиг версии 1 читается и получает режимы папок по умолчанию."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "folders": [
+                    {
+                        "folder_id": new_folder_id(),
+                        "label": "Сервер",
+                        "path": str(tmp_path / "server"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+    assert config.version == CONFIG_VERSION
+    assert config.folders[0].mode is FolderMode.SEND_RECEIVE
+
+
+def test_folder_mode_defaults_to_sendreceive(tmp_path: Path) -> None:
+    """Новая папка по умолчанию двусторонняя."""
+    assert make_folder(tmp_path).mode is FolderMode.SEND_RECEIVE
+
+
+def test_folder_mode_roundtrip(tmp_path: Path) -> None:
+    """Режим папки сохраняется и читается."""
+    config = AppConfig()
+    config.upsert_folder(make_folder(tmp_path, mode=FolderMode.SEND_ONLY))
+
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+    assert loaded.folders[0].mode is FolderMode.SEND_ONLY
+
+
+def test_invalid_folder_mode_rejected() -> None:
+    """Неизвестный режим папки не принимается."""
+    folder = FolderConfig(
+        folder_id=new_folder_id(),
+        label="x",
+        path=str(Path.cwd()),
+        mode="both",  # type: ignore[arg-type]
+    )
+    with pytest.raises(ConfigError, match="режим"):
+        folder.validate()
+
+
+def test_folder_mode_type_checked_on_load(tmp_path: Path) -> None:
+    """Режим папки в файле должен быть строкой из допустимых."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": CONFIG_VERSION,
+                "folders": [
+                    {
+                        "folder_id": new_folder_id(),
+                        "label": "Сервер",
+                        "path": str(tmp_path / "server"),
+                        "mode": 5,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="режим"):
         load_config(path)
 
 

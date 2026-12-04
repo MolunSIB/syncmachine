@@ -13,6 +13,7 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +23,24 @@ from core.i18n import tr
 from core.identity import is_valid_login
 from core.jsonio import read_json, write_json_atomic
 
-CONFIG_VERSION = 1
+CONFIG_VERSION = 2
+# Версия 1 не знала о режимах папок: при чтении она мигрирует в текущую.
+SUPPORTED_CONFIG_VERSIONS = (1, CONFIG_VERSION)
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
 DEFAULT_TIMEOUT = 10.0
+
+
+class FolderMode(StrEnum):
+    """Локальный режим синхронизации папки.
+
+    Режим не передаётся другим пирам: на каждом устройстве он выбирается
+    отдельно. ``sendreceive`` повторяет прежнее поведение.
+    """
+
+    SEND_RECEIVE = "sendreceive"
+    SEND_ONLY = "sendonly"
+    RECEIVE_ONLY = "receiveonly"
+
 
 _FOLDER_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
@@ -90,15 +106,20 @@ class FolderConfig:
     peers: tuple[str, ...] = ()
     plugins: tuple[str, ...] = ()
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mode: FolderMode = FolderMode.SEND_RECEIVE
 
     def validate(self) -> None:
-        """Проверяет идентификатор, путь, пиров и плагины."""
+        """Проверяет идентификатор, путь, пиров, плагины и режим."""
         if not _FOLDER_ID_PATTERN.fullmatch(self.folder_id):
             raise ConfigError(tr("error.config.folder_id_invalid", folder_id=self.folder_id))
         if not self.label.strip():
             raise ConfigError(tr("error.config.label_empty"))
         if not os.path.isabs(os.path.expanduser(self.path)):
             raise ConfigError(tr("error.config.path_not_absolute", path=self.path))
+        try:
+            self.mode = FolderMode(self.mode)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(tr("error.config.folder_mode_invalid", mode=self.mode)) from exc
 
         for login in self.peers:
             if not is_valid_login(login):
@@ -132,6 +153,7 @@ class FolderConfig:
             "peers": list(self.peers),
             "plugins": list(self.plugins),
             "plugin_settings": self.plugin_settings,
+            "mode": FolderMode(self.mode).value,
         }
 
     @classmethod
@@ -147,6 +169,7 @@ class FolderConfig:
             peers=tuple(_optional_str_list(data, "peers", folder_context)),
             plugins=tuple(_optional_str_list(data, "plugins", folder_context)),
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
+            mode=_optional_folder_mode(data),
         )
         folder.validate()
         return folder
@@ -265,7 +288,7 @@ class AppConfig:
         version = data.get("version")
         if isinstance(version, bool) or not isinstance(version, int):
             raise ConfigError(tr("error.config.version_missing"))
-        if version != CONFIG_VERSION:
+        if version not in SUPPORTED_CONFIG_VERSIONS:
             raise ConfigError(
                 tr(
                     "error.config.version_unsupported",
@@ -322,7 +345,8 @@ class AppConfig:
             allow_unsigned_plugins=allow_unsigned_plugins,
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             folders=[FolderConfig.from_dict(item) for item in raw_folders],
-            version=version,
+            # После миграции файл всегда сохраняется в актуальной версии.
+            version=CONFIG_VERSION,
         )
         config.validate()
         return config
@@ -394,6 +418,16 @@ def _validate_plugin_settings(
                     context=context,
                 )
             )
+
+
+def _optional_folder_mode(data: Mapping[str, object]) -> FolderMode:
+    value = data.get("mode", FolderMode.SEND_RECEIVE.value)
+    if not isinstance(value, str):
+        raise ConfigError(tr("error.config.folder_mode_invalid", mode=value))
+    try:
+        return FolderMode(value)
+    except ValueError as exc:
+        raise ConfigError(tr("error.config.folder_mode_invalid", mode=value)) from exc
 
 
 def _require_str(data: Mapping[str, object], key: str, context: str) -> str:
