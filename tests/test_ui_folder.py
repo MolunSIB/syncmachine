@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QCheckBox, QDialog, QLineEdit, QSpinBox
 from pytestqt.qtbot import QtBot
 
-from core.config import FolderConfig
+from core.config import FolderConfig, FolderMode
 from core.errors import ConfigError, PluginError
 from core.identity import generate_identity
 from core.peer_store import Peer, PeerStore
@@ -126,6 +126,32 @@ def test_new_folder_prefills_and_builds(qtbot: QtBot, tmp_path: Path) -> None:
     assert folder.plugin_settings["demo"]["memory"] == 1024
     assert folder.plugin_settings["demo"]["enabled"] is True
     assert "note" not in folder.plugin_settings["demo"]
+
+
+def test_new_folder_mode_defaults_to_sendreceive(qtbot: QtBot, tmp_path: Path) -> None:
+    """Новая папка создаётся двусторонней."""
+    peers, _, _ = make_peers(tmp_path)
+    dialog = FolderDialog([DemoPlugin()], peers)
+    qtbot.addWidget(dialog)
+    dialog.label_edit.setText("Мир")
+    dialog.path_edit.setText(str(tmp_path / "world"))
+
+    assert dialog.collect_folder().mode is FolderMode.SEND_RECEIVE
+
+
+def test_edit_preserves_mode_and_allows_change(qtbot: QtBot, tmp_path: Path) -> None:
+    """Режим читается из папки и сохраняется после изменения."""
+    peers, trusted, _ = make_peers(tmp_path)
+    folder = make_folder(tmp_path, trusted, mode=FolderMode.SEND_ONLY)
+    dialog = FolderDialog([DemoPlugin()], peers, folder)
+    qtbot.addWidget(dialog)
+
+    assert dialog.mode_combo.currentData() == FolderMode.SEND_ONLY.value
+
+    index = dialog.mode_combo.findData(FolderMode.RECEIVE_ONLY.value)
+    dialog.mode_combo.setCurrentIndex(index)
+
+    assert dialog.collect_folder().mode is FolderMode.RECEIVE_ONLY
 
 
 def test_edit_preserves_id_and_values(qtbot: QtBot, tmp_path: Path) -> None:

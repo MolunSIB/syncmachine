@@ -14,7 +14,14 @@ from PySide6.QtWidgets import QApplication, QDialog
 from pytestqt.qtbot import QtBot
 
 from core.checks import CheckError, CheckOutcome, CheckReport
-from core.config import AppConfig, FolderConfig, SyncthingConfig, load_config, save_config
+from core.config import (
+    AppConfig,
+    FolderConfig,
+    FolderMode,
+    SyncthingConfig,
+    load_config,
+    save_config,
+)
 from core.identity import Identity, generate_identity
 from core.peer_store import Peer, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
@@ -38,6 +45,8 @@ class FakeSyncthing:
         self.folders: dict[str, tuple[str, str, FolderType, tuple[str, ...]]] = {}
         self.removed: list[str] = []
         self.scanned: list[str] = []
+        self.overridden: list[str] = []
+        self.reverted: list[str] = []
         self.statuses: dict[str, FolderStatus] = {}
         self.error: str | None = None
 
@@ -72,6 +81,12 @@ class FakeSyncthing:
 
     def scan_folder(self, folder_id: str) -> None:
         self.scanned.append(folder_id)
+
+    def override_folder(self, folder_id: str) -> None:
+        self.overridden.append(folder_id)
+
+    def revert_folder(self, folder_id: str) -> None:
+        self.reverted.append(folder_id)
 
 
 class DemoPlugin(FolderPlugin):
@@ -326,6 +341,113 @@ def test_remove_folder_cancelled(
 
     assert env.config.get_folder(FOLDER_ID) is not None
     assert env.client.removed == []
+
+
+def test_mode_column_shows_mode(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
+    """Режим папки виден в таблице."""
+    folder = make_folder(tmp_path)
+    folder.mode = FolderMode.SEND_ONLY
+    env = make_env(qtbot, tmp_path, folder=folder)
+
+    assert env.window.table.item(0, 5).text() == "Только отправка"
+
+
+def test_set_folder_mode_updates_config_and_syncthing(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Смена режима сохраняется и применяется к Syncthing."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: True)
+
+    env.window.set_folder_mode(FolderMode.SEND_ONLY)
+
+    qtbot.waitUntil(
+        lambda: env.config.get_folder(FOLDER_ID).mode is FolderMode.SEND_ONLY,  # type: ignore[union-attr]
+        timeout=5000,
+    )
+    assert env.client.folders[FOLDER_ID][2] is FolderType.SEND_ONLY
+    qtbot.waitUntil(
+        lambda: env.window.table.item(0, 5).text() == "Только отправка",
+        timeout=5000,
+    )
+
+
+def test_set_folder_mode_cancelled(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отмена подтверждения не меняет режим."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: False)
+
+    env.window.set_folder_mode(FolderMode.RECEIVE_ONLY)
+
+    assert env.config.get_folder(FOLDER_ID).mode is FolderMode.SEND_RECEIVE  # type: ignore[union-attr]
+
+
+def test_override_sends_local_changes(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Кнопка отправки вызывает override для sendonly."""
+    folder = make_folder(tmp_path)
+    folder.mode = FolderMode.SEND_ONLY
+    env = make_env(qtbot, tmp_path, folder=folder)
+    env.window.table.selectRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: True)
+
+    env.window.override_folder()
+
+    qtbot.waitUntil(lambda: env.client.overridden == [FOLDER_ID], timeout=5000)
+    qtbot.waitUntil(
+        lambda: "отправлены" in env.window.status_label.text(),
+        timeout=5000,
+    )
+
+
+def test_revert_discards_local_changes(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Кнопка отмены вызывает revert для receiveonly."""
+    folder = make_folder(tmp_path)
+    folder.mode = FolderMode.RECEIVE_ONLY
+    env = make_env(qtbot, tmp_path, folder=folder)
+    env.window.table.selectRow(0)
+    monkeypatch.setattr("ui.main_window.confirm", lambda *args, **kwargs: True)
+
+    env.window.revert_folder()
+
+    qtbot.waitUntil(lambda: env.client.reverted == [FOLDER_ID], timeout=5000)
+    qtbot.waitUntil(
+        lambda: "отменены" in env.window.status_label.text(),
+        timeout=5000,
+    )
+
+
+def test_override_ignored_for_other_mode(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """В двусторонней папке отправка локальных изменений недоступна."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.table.selectRow(0)
+
+    env.window.override_folder()
+
+    assert env.client.overridden == []
 
 
 def test_status_refresh(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:

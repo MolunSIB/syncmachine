@@ -13,6 +13,7 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import paths
-from core.config import FolderConfig, new_folder_id
+from core.config import FolderConfig, FolderMode, new_folder_id
 from core.errors import PluginError, SyncMachineError
 from core.i18n import tr
 from core.peer_store import Peer, PeerStatus
@@ -41,6 +42,20 @@ _PEER_STATUS_KEYS = {
     PeerStatus.TRUSTED: "ui.peer_status.trusted",
     PeerStatus.REJECTED: "ui.peer_status.rejected",
 }
+
+_FOLDER_MODE_KEYS = {
+    FolderMode.SEND_RECEIVE: "ui.folder.mode.sendreceive",
+    FolderMode.SEND_ONLY: "ui.folder.mode.sendonly",
+    FolderMode.RECEIVE_ONLY: "ui.folder.mode.receiveonly",
+}
+
+
+def folder_mode_label(mode: FolderMode | str) -> str:
+    """Переводит режим папки в подпись для интерфейса."""
+    try:
+        return tr(_FOLDER_MODE_KEYS[FolderMode(mode)])
+    except (ValueError, KeyError):
+        return str(mode)
 
 
 class FolderDialog(QDialog):
@@ -81,9 +96,22 @@ class FolderDialog(QDialog):
         path_layout.addWidget(self.path_edit)
         path_layout.addWidget(self.path_browse)
 
+        self.mode_combo = QComboBox(self)
+        for mode in FolderMode:
+            self.mode_combo.addItem(folder_mode_label(mode), mode.value)
+        current_mode = folder.mode if folder is not None else FolderMode.SEND_RECEIVE
+        mode_index = self.mode_combo.findData(FolderMode(current_mode).value)
+        if mode_index >= 0:
+            self.mode_combo.setCurrentIndex(mode_index)
+        mode_hint = QLabel(tr("ui.folder.mode_hint"), self)
+        mode_hint.setWordWrap(True)
+        mode_hint.setObjectName("hint")
+
         form = QFormLayout()
         form.addRow(tr("ui.folder.label"), self.label_edit)
         form.addRow(tr("ui.folder.path"), path_row)
+        form.addRow(tr("ui.folder.mode"), self.mode_combo)
+        form.addRow(mode_hint)
 
         self.peers_list = QListWidget(self)
         self.peers_list.setMaximumHeight(120)
@@ -169,6 +197,7 @@ class FolderDialog(QDialog):
             peers=tuple(self._selected_peer_logins()),
             plugins=tuple(plugin_ids),
             plugin_settings=settings,
+            mode=FolderMode(self.mode_combo.currentData()),
         )
         folder.validate()
         return folder

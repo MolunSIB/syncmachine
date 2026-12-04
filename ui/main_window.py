@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QObject, QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
+    QAction,
     QCloseEvent,
     QColor,
     QDesktopServices,
@@ -50,7 +52,14 @@ from PySide6.QtWidgets import (
 
 from core import paths
 from core.checks import CheckError, CheckOutcome, CheckRegistry
-from core.config import AppConfig, FolderConfig, SyncthingConfig, load_config, save_config
+from core.config import (
+    AppConfig,
+    FolderConfig,
+    FolderMode,
+    SyncthingConfig,
+    load_config,
+    save_config,
+)
 from core.errors import SyncEngineError, SyncMachineError
 from core.folder_service import FolderService, SyncthingApi
 from core.i18n import tr
@@ -76,7 +85,7 @@ from core.plugin_registry import (
 from core.plugin_trust import PublisherTrustStore
 from core.sync_engine import SyncState, SyncthingClient
 from ui.async_task import TaskRunner
-from ui.folder_dialog import FolderDialog
+from ui.folder_dialog import FolderDialog, folder_mode_label
 from ui.notifications import NotificationStack, confirm
 from ui.peers_dialog import PeersDialog
 from ui.settings_dialog import SettingsDialog
@@ -421,7 +430,7 @@ class MainWindow(QMainWindow):
         self.empty_label.hide()
         layout.addWidget(self.empty_label)
 
-        self.table = QTableWidget(0, 5, page)
+        self.table = QTableWidget(0, 6, page)
         self.table.setHorizontalHeaderLabels(
             [
                 tr("ui.folder.label"),
@@ -429,6 +438,7 @@ class MainWindow(QMainWindow):
                 tr("ui.folder.peers"),
                 tr("ui.folder.plugins"),
                 tr("ui.main.status"),
+                tr("ui.folder.mode"),
             ]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -742,6 +752,9 @@ class MainWindow(QMainWindow):
                 QColor(status_color(state, self._palette, self._config.colorblind))
             )
             self.table.setItem(row, 4, state_item)
+            mode_item = QTableWidgetItem(self._mode_label(folder.mode))
+            mode_item.setToolTip(tr("ui.folder.mode_hint"))
+            self.table.setItem(row, 5, mode_item)
         self.table.blockSignals(False)
         self.table.resizeColumnsToContents()
 
@@ -837,6 +850,10 @@ class MainWindow(QMainWindow):
             plugin = self._plugins.get(plugin_id)
             titles.append(plugin.title if plugin is not None else plugin_id)
         return ", ".join(titles) or "—"
+
+    @staticmethod
+    def _mode_label(mode: FolderMode | str) -> str:
+        return folder_mode_label(mode)
 
     def _update_stats(self) -> None:
         self.folders_chip.setText(tr("ui.main.stats_folders", count=len(self._config.folders)))
@@ -1315,9 +1332,26 @@ class MainWindow(QMainWindow):
         if row < 0:
             return
         self.table.selectRow(row)
+        folder = self.selected_folder()
         menu = QMenu(self)
         edit_action = menu.addAction(tr("ui.common.edit"))
         scan_action = menu.addAction(tr("ui.main.scan"))
+
+        mode_actions: dict[QAction, FolderMode] = {}
+        mode_menu = menu.addMenu(tr("ui.main.folder_mode"))
+        for mode in FolderMode:
+            action = mode_menu.addAction(self._mode_label(mode))
+            action.setCheckable(True)
+            action.setChecked(folder is not None and FolderMode(folder.mode) is mode)
+            mode_actions[action] = mode
+
+        override_action: QAction | None = None
+        revert_action: QAction | None = None
+        if folder is not None and FolderMode(folder.mode) is FolderMode.SEND_ONLY:
+            override_action = menu.addAction(tr("ui.main.override_folder"))
+        if folder is not None and FolderMode(folder.mode) is FolderMode.RECEIVE_ONLY:
+            revert_action = menu.addAction(tr("ui.main.revert_folder"))
+
         open_action = menu.addAction(tr("ui.main.open_folder"))
         copy_action = menu.addAction(tr("ui.main.copy_path"))
         menu.addSeparator()
@@ -1327,6 +1361,12 @@ class MainWindow(QMainWindow):
             self.edit_folder()
         elif chosen is scan_action:
             self.scan_folder()
+        elif chosen in mode_actions:
+            self.set_folder_mode(mode_actions[chosen])
+        elif chosen is override_action:
+            self.override_folder()
+        elif chosen is revert_action:
+            self.revert_folder()
         elif chosen is open_action:
             self.open_selected_folder()
         elif chosen is copy_action:
@@ -1611,6 +1651,66 @@ class MainWindow(QMainWindow):
             self._show_status(tr("ui.main.folder_removed", label=folder.label))
         self.refresh_statuses()
 
+    def set_folder_mode(self, mode: FolderMode) -> None:
+        """Меняет локальный режим папки после подтверждения."""
+        folder = self.selected_folder()
+        if folder is None:
+            self._show_status(tr("ui.main.no_selection"))
+            return
+        if FolderMode(folder.mode) is mode:
+            return
+        message = tr(
+            "ui.main.mode_change_confirm",
+            label=folder.label,
+            mode=self._mode_label(mode),
+        )
+        if not confirm(self, message):
+            return
+        self._start_apply(replace(folder, mode=mode))
+
+    def override_folder(self) -> None:
+        """Отправляет локальные изменения папки ``sendonly``."""
+        folder = self.selected_folder()
+        if folder is None:
+            self._show_status(tr("ui.main.no_selection"))
+            return
+        if FolderMode(folder.mode) is not FolderMode.SEND_ONLY:
+            return
+        if not confirm(self, tr("ui.main.override_confirm", label=folder.label)):
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._service.override_folder(folder.folder_id),
+            on_success=lambda _result: self._changes_applied(
+                tr("ui.main.override_done", label=folder.label)
+            ),
+            on_error=self._task_failed,
+        )
+
+    def revert_folder(self) -> None:
+        """Отменяет локальные изменения папки ``receiveonly``."""
+        folder = self.selected_folder()
+        if folder is None:
+            self._show_status(tr("ui.main.no_selection"))
+            return
+        if FolderMode(folder.mode) is not FolderMode.RECEIVE_ONLY:
+            return
+        if not confirm(self, tr("ui.main.revert_confirm", label=folder.label)):
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._service.revert_folder(folder.folder_id),
+            on_success=lambda _result: self._changes_applied(
+                tr("ui.main.revert_done", label=folder.label)
+            ),
+            on_error=self._task_failed,
+        )
+
+    def _changes_applied(self, message: str) -> None:
+        self._set_busy(False)
+        self._show_status(message)
+        self.refresh_statuses()
+
     def scan_folder(self) -> None:
         """Просит Syncthing пересканировать выбранную папку."""
         folder = self.selected_folder()
@@ -1675,6 +1775,19 @@ class MainWindow(QMainWindow):
                 need=status.need_bytes,
                 total=status.global_bytes,
             )
+            mode = FolderMode(folder.mode)
+            if mode is FolderMode.RECEIVE_ONLY and status.receive_only_changed_files:
+                extra = tr(
+                    "ui.main.status_receive_only_changed",
+                    count=status.receive_only_changed_files,
+                )
+                tooltip = f"{tooltip}\n{extra}"
+            elif mode is FolderMode.SEND_ONLY and (status.need_files or status.need_deletes):
+                extra = tr(
+                    "ui.main.status_remote_pending",
+                    count=status.need_files + status.need_deletes,
+                )
+                tooltip = f"{tooltip}\n{extra}"
             statuses[folder.folder_id] = (text, tooltip, str(state))
         return statuses, first_error
 
