@@ -22,6 +22,7 @@ from core.config import (
     load_config,
     save_config,
 )
+from core.i18n import get_locale
 from core.identity import Identity, generate_identity
 from core.peer_store import Peer, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
@@ -448,6 +449,27 @@ def test_override_ignored_for_other_mode(
     env.window.override_folder()
 
     assert env.client.overridden == []
+
+
+def test_language_switch_rebuilds_interface(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Смена языка сразу перестраивает подписи без перезапуска."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    assert env.window.add_button.text() == "Добавить папку"
+
+    env.window.open_settings_drawer()
+    drawer = env.window.drawer
+    index = drawer.form.language_combo.findData("en")
+    drawer.form.language_combo.setCurrentIndex(index)
+    drawer.save()
+
+    qtbot.waitUntil(lambda: env.window.add_button.text() == "Add folder", timeout=5000)
+    assert get_locale() == "en"
+    assert env.window.table.horizontalHeaderItem(0).text() == "Name"
+    assert env.window.nav_folders.text() == "Folders"
 
 
 def test_status_refresh(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:

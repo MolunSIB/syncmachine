@@ -154,8 +154,10 @@ class SettingsDrawer(QFrame):
                 return
 
         self._config = config
-        self.saved.emit(config)
+        # Закрываемся до сигнала: главное окно может пересобрать интерфейс
+        # при смене языка и удалить эту панель.
         self.close_drawer()
+        self.saved.emit(config)
 
     def _animate(self, start: int, end: int) -> None:
         self._animation.stop()

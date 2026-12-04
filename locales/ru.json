@@ -524,7 +524,7 @@
     "ui.settings.login": "Логин",
     "ui.settings.public_key": "Публичный ключ",
     "ui.settings.seconds": "с",
-    "ui.settings.language_hint": "Язык применяется после перезапуска приложения.",
+    "ui.settings.language_hint": "Язык интерфейса меняется сразу после сохранения.",
     "ui.settings.checking": "Проверка подключения…",
     "ui.settings.connection_ok": "Syncthing доступен. Device ID: {device_id}",
     "ui.settings.connection_failed": "Не удалось подключиться: {error}",

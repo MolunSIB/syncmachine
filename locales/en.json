@@ -524,7 +524,7 @@
     "ui.settings.login": "Login",
     "ui.settings.public_key": "Public key",
     "ui.settings.seconds": "s",
-    "ui.settings.language_hint": "The language is applied after restarting the application.",
+    "ui.settings.language_hint": "The interface language changes immediately after saving.",
     "ui.settings.checking": "Testing connection…",
     "ui.settings.connection_ok": "Syncthing is available. Device ID: {device_id}",
     "ui.settings.connection_failed": "Connection failed: {error}",

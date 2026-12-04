@@ -62,7 +62,7 @@ from core.config import (
 )
 from core.errors import SyncEngineError, SyncMachineError
 from core.folder_service import FolderService, SyncthingApi
-from core.i18n import tr
+from core.i18n import get_locale, tr
 from core.identity import Identity
 from core.logging_setup import LOG_DATE_FORMAT, LOG_FORMAT
 from core.peer_store import PeerStore
@@ -231,6 +231,9 @@ class MainWindow(QMainWindow):
         self._log_paused = False
         self._palette = resolve_theme(config.theme)
         self._section = config.last_section if config.last_section in _SECTIONS else "folders"
+        self._locale = get_locale()
+        self._connection_state = "unknown"
+        self._status_generation = 0
 
         self.setWindowTitle(tr("ui.main.title"))
         self.resize(1120, 760)
@@ -1747,10 +1750,11 @@ class MainWindow(QMainWindow):
         client = self._client
         folders = tuple(self._config.folders)
         self._status_task = True
+        generation = self._status_generation
         self._runner.run(
             lambda: self._collect_statuses(client, folders),
-            on_success=self._statuses_ready,
-            on_error=self._statuses_failed,
+            on_success=lambda result: self._statuses_ready(result, generation),
+            on_error=lambda message: self._statuses_failed(message, generation),
         )
 
     def _collect_statuses(
@@ -1791,7 +1795,9 @@ class MainWindow(QMainWindow):
             statuses[folder.folder_id] = (text, tooltip, str(state))
         return statuses, first_error
 
-    def _statuses_ready(self, result: object) -> None:
+    def _statuses_ready(self, result: object, generation: int) -> None:
+        if generation != self._status_generation:
+            return
         self._status_task = False
         if not isinstance(result, tuple) or len(result) != 2:
             return
@@ -1815,7 +1821,9 @@ class MainWindow(QMainWindow):
             self._set_connection("online")
         self.refresh_folders(preserve_details=True)
 
-    def _statuses_failed(self, message: str) -> None:
+    def _statuses_failed(self, message: str, generation: int) -> None:
+        if generation != self._status_generation:
+            return
         self._status_task = False
         self._set_connection("offline")
         if message != self._last_status_error:
@@ -1824,6 +1832,7 @@ class MainWindow(QMainWindow):
         self._show_status(message, error=True)
 
     def _set_connection(self, state: str) -> None:
+        self._connection_state = state
         if state == "online":
             text = tr("ui.main.connection_online")
             name = "syncOnline"
@@ -1871,6 +1880,7 @@ class MainWindow(QMainWindow):
             self._apply_config(result)
 
     def _apply_config(self, config: AppConfig) -> None:
+        locale_changed = get_locale() != self._locale
         self._config = config
         self._syncmeta_root = (
             Path(config.syncmeta_dir).expanduser() if config.syncmeta_dir is not None else None
@@ -1879,9 +1889,82 @@ class MainWindow(QMainWindow):
         self._service = self._make_service()
         self._palette = resolve_theme(config.theme)
         self._apply_theme()
+        if locale_changed:
+            self._locale = get_locale()
+            self._reload_for_locale()
+        else:
+            self.refresh_folders()
+            self.refresh_statuses()
+        self._show_status(tr("ui.settings.saved"))
+
+    def _reload_for_locale(self) -> None:
+        """Перестраивает интерфейс, чтобы все подписи получили новый язык.
+
+        Qt не переводит уже созданные виджеты автоматически, поэтому окно
+        собирается заново из тех же данных. Выбранная папка, фильтры и
+        вкладки сохраняются.
+        """
+        selected = self.selected_folder_id()
+        search = self.search_edit.text()
+        status_filter = self.status_filter_combo.currentData()
+        sort_key = self.sort_combo.currentData()
+        log_level = self.log_level_combo.currentData()
+        log_search = self.log_search_edit.text()
+        plugin_tab = self.plugins_tabs.currentIndex()
+        drawer_open = self.drawer.is_open
+
+        self.setUpdatesEnabled(False)
+        old_central = self.takeCentralWidget()
+        if old_central is not None:
+            old_central.deleteLater()
+        self.statusBar().removeWidget(self.status_label)
+        self.status_label.deleteLater()
+
+        self._status_cache.clear()
+        self._status_generation += 1
+        self._status_task = False
+
+        self._build_ui()
+        self.setWindowTitle(tr("ui.main.title"))
+
+        self.search_edit.blockSignals(True)
+        self.status_filter_combo.blockSignals(True)
+        self.sort_combo.blockSignals(True)
+        self.search_edit.setText(search)
+        self._select_combo_data(self.status_filter_combo, status_filter)
+        self._select_combo_data(self.sort_combo, sort_key)
+        self.search_edit.blockSignals(False)
+        self.status_filter_combo.blockSignals(False)
+        self.sort_combo.blockSignals(False)
+
+        self.log_level_combo.blockSignals(True)
+        self.log_search_edit.blockSignals(True)
+        self._select_combo_data(self.log_level_combo, log_level)
+        self.log_search_edit.setText(log_search)
+        self.log_level_combo.blockSignals(False)
+        self.log_search_edit.blockSignals(False)
+        self.plugins_tabs.setCurrentIndex(plugin_tab)
+        if self._log_paused:
+            self.log_pause_button.setText(tr("ui.main.log_resume"))
+
+        self._set_connection(self._connection_state)
         self.refresh_folders()
         self.refresh_statuses()
-        self._show_status(tr("ui.settings.saved"))
+        self._refresh_log_view()
+        self.show_section(self._section)
+        if selected is not None:
+            row = self._row_for(selected)
+            if row >= 0:
+                self.table.selectRow(row)
+        if drawer_open:
+            self.open_settings_drawer()
+        self.setUpdatesEnabled(True)
+
+    @staticmethod
+    def _select_combo_data(combo: QComboBox, value: object) -> None:
+        index = combo.findData(value)
+        if index >= 0:
+            combo.setCurrentIndex(index)
 
     def _make_service(self) -> FolderService:
         return FolderService(
