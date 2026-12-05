@@ -6,11 +6,12 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.2** — the Windows `.exe` and Linux `tar.gz` are ready;
-> the first-run wizard chooses directories and how Syncthing is installed, and
-> the application starts and stops managed Syncthing by itself. Folders now have
-> local “two-way”, “send only” and “receive only” modes, plus file versioning
-> provided by Syncthing.
+> Status: **version 0.1.3** — the Windows `.exe` is ready; the Linux build is
+> not published in this release, but the build tools are preserved. The
+> first-run wizard chooses directories and how Syncthing is installed, and the
+> application starts and stops managed Syncthing by itself. Folders have local
+> “two-way”, “send only” and “receive only” modes, file versioning and conflict
+> copy resolution provided by Syncthing.
 
 ## Contents
 
@@ -89,6 +90,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 15 | README: Syncthing, Porthole, roles, custom plugins | done |
 | 16 | Local folder modes (`0.1.1`) | done |
 | 17 | File versioning (`0.1.2`) | done |
+| 18 | Conflict copy resolution (`0.1.3`) | done |
 
 ## How Syncthing works
 
@@ -171,6 +173,23 @@ The folder settings control the version count, retention period and cleanup
 interval. The `_syncmeta` service folder always runs without versioning, and the
 `.stversions` directory is excluded from the plugin manifest and is not treated
 as world content.
+
+### Conflict copies
+
+When the same file changes on several devices, Syncthing creates a copy named
+`name.sync-conflict-…` next to the current file. The “Conflicts” button searches
+all folders, while the context-menu action checks only the selected folder. For
+each copy the dialog shows the folder, current file, copy name, size and
+modification time; the directory can be opened in the file manager.
+
+Resolution is explicit:
+
+- **Keep current** — deletes the conflict copy;
+- **Take copy** — replaces the current file with the copy; if the current file
+  is missing, the copy becomes the main file.
+
+The `.stversions` and `.stfolder` service directories are skipped, and both the
+scan and file operations run in the background.
 
 ## Roles
 
@@ -484,8 +503,8 @@ list.
 Unpack and install without root:
 
 ```bash
-tar -xzf SyncMachine-0.1.2-linux-x64.tar.gz
-cd SyncMachine-0.1.2-linux-x64
+tar -xzf SyncMachine-0.1.3-linux-x64.tar.gz
+cd SyncMachine-0.1.3-linux-x64
 ./install.sh
 ```
 
