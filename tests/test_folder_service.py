@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from core.config import FolderConfig, FolderMode
+from core.config import FolderConfig, FolderMode, VersioningConfig, VersioningMode
 from core.errors import ConfigError, SyncEngineError, SyncMachineError, TrustError
 from core.folder_service import FolderService
 from core.identity import generate_identity
 from core.peer_store import Peer, PeerStore
-from core.sync_engine import FolderStatus, FolderType
+from core.sync_engine import FolderStatus, FolderType, SyncthingVersioning
 from core.sync_meta import SYNCMETA_FOLDER_ID, folder_meta_path, load_folder_meta
 from plugins.minecraft.plugin import MinecraftPlugin
 
@@ -34,6 +34,7 @@ class FakeSyncthing:
     def __init__(self, error: str | None = None) -> None:
         self.devices: dict[str, str] = {}
         self.folders: dict[str, tuple[str, str, FolderType, tuple[str, ...]]] = {}
+        self.versioning: dict[str, SyncthingVersioning] = {}
         self.removed: list[str] = []
         self.overridden: list[str] = []
         self.reverted: list[str] = []
@@ -54,9 +55,11 @@ class FakeSyncthing:
         path: str,
         folder_type: FolderType,
         device_ids: tuple[str, ...],
+        versioning: SyncthingVersioning | None = None,
     ) -> object:
         self._check()
         self.folders[folder_id] = (label, path, folder_type, tuple(device_ids))
+        self.versioning[folder_id] = versioning or SyncthingVersioning()
         return object()
 
     def remove_folder(self, folder_id: str) -> None:
@@ -205,6 +208,63 @@ def test_apply_folder_maps_mode_to_syncthing(
 
     assert client.folders[FOLDER_ID][2] is folder_type
     assert client.folders[SYNCMETA_FOLDER_ID][2] is FolderType.SEND_RECEIVE
+
+
+@pytest.mark.parametrize(
+    ("versioning", "expected_type", "expected_params"),
+    [
+        (VersioningConfig(), "", {}),
+        (
+            VersioningConfig(mode=VersioningMode.TRASHCAN),
+            "trashcan",
+            {"cleanupIntervalS": "86400"},
+        ),
+        (
+            VersioningConfig(mode=VersioningMode.SIMPLE, keep=7, cleanup_interval_hours=2),
+            "simple",
+            {"cleanupIntervalS": "7200", "keep": "7"},
+        ),
+        (
+            VersioningConfig(mode=VersioningMode.STAGGERED, max_age_days=10),
+            "staggered",
+            {"cleanupIntervalS": "86400", "maxAgeS": "864000"},
+        ),
+    ],
+)
+def test_apply_folder_maps_versioning(
+    tmp_path: Path,
+    versioning: VersioningConfig,
+    expected_type: str,
+    expected_params: dict[str, str],
+) -> None:
+    """Политика версионирования превращается в параметры Syncthing."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    trusted = make_peer(store, "PC-A", DEVICE_A)
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client)
+    folder = make_folder(tmp_path, peers=(trusted.login,))
+    folder.versioning = versioning
+
+    service.apply_folder(folder)
+
+    stored = client.versioning[FOLDER_ID]
+    assert stored.type == expected_type
+    assert stored.params == expected_params
+    assert stored.cleanup_interval_s == int(expected_params.get("cleanupIntervalS", "0"))
+
+
+def test_syncmeta_has_no_versioning(tmp_path: Path) -> None:
+    """Служебная папка _syncmeta никогда не хранит версии."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    trusted = make_peer(store, "PC-A", DEVICE_A)
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client)
+    folder = make_folder(tmp_path, peers=(trusted.login,))
+    folder.versioning = VersioningConfig(mode=VersioningMode.SIMPLE)
+
+    service.apply_folder(folder)
+
+    assert client.versioning[SYNCMETA_FOLDER_ID].type == ""
 
 
 def test_override_folder_rescans(tmp_path: Path) -> None:

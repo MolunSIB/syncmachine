@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Protocol
 
 from core import paths
-from core.config import FolderConfig, FolderMode
+from core.config import FolderConfig, FolderMode, VersioningConfig, VersioningMode
 from core.errors import SyncMachineError, SyncMetaError, TrustError
 from core.i18n import tr
 from core.identity import Identity
 from core.peer_store import Peer, PeerStatus, PeerStore
 from core.plugin_base import FolderPlugin
-from core.sync_engine import FolderStatus, FolderType
+from core.sync_engine import FolderStatus, FolderType, SyncthingVersioning
 from core.sync_meta import (
     SYNCMETA_FOLDER_ID,
     FolderMeta,
@@ -48,6 +48,7 @@ class SyncthingApi(Protocol):
         path: str,
         folder_type: FolderType,
         device_ids: tuple[str, ...],
+        versioning: SyncthingVersioning | None = None,
     ) -> object:
         """Создаёт папку или обновляет её параметры."""
 
@@ -188,6 +189,7 @@ class FolderService:
             folder.path,
             folder_type_for(folder.mode),
             tuple(device_ids),
+            versioning_for(folder.versioning),
         )
 
     def override_folder(self, folder_id: str) -> None:
@@ -233,3 +235,24 @@ class FolderService:
 def folder_type_for(mode: FolderMode) -> FolderType:
     """Переводит локальный режим папки в тип Syncthing."""
     return FolderType(FolderMode(mode).value)
+
+
+def versioning_for(versioning: VersioningConfig) -> SyncthingVersioning:
+    """Переводит настройки версионирования приложения в формат Syncthing."""
+    versioning.validate()
+    mode = VersioningMode(versioning.mode)
+    if mode is VersioningMode.NONE:
+        # Пустой тип явно снимает ранее заданную политику.
+        return SyncthingVersioning()
+
+    cleanup_interval_s = versioning.cleanup_interval_hours * 3600
+    params: dict[str, str] = {"cleanupIntervalS": str(cleanup_interval_s)}
+    if mode is VersioningMode.SIMPLE:
+        params["keep"] = str(versioning.keep)
+    elif mode is VersioningMode.STAGGERED:
+        params["maxAgeS"] = str(versioning.max_age_days * 86400)
+    return SyncthingVersioning(
+        type=mode.value,
+        params=params,
+        cleanup_interval_s=cleanup_interval_s,
+    )

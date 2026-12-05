@@ -12,6 +12,7 @@ from core.sync_engine import (
     SyncState,
     SyncthingClient,
     SyncthingFolder,
+    SyncthingVersioning,
     normalize_device_id,
 )
 from tests.fakes.fake_syncthing import DEFAULT_DEVICE_ID, FakeSyncthing
@@ -88,14 +89,82 @@ def test_upsert_patches_existing_folder(client: SyncthingClient, fake: FakeSynct
         "path": "D:/old",
         "type": "sendreceive",
         "devices": [{"deviceID": DEFAULT_DEVICE_ID}],
-        "versioning": {"type": "simple"},
+        "fsWatcherEnabled": True,
     }
 
     client.ensure_folder(FOLDER_ID, "new", "D:/new", FolderType.SEND_ONLY, ())
     stored = fake.folders[FOLDER_ID]
     assert stored["label"] == "new"
     assert stored["type"] == "sendonly"
-    assert stored["versioning"] == {"type": "simple"}
+    assert stored["fsWatcherEnabled"] is True
+
+
+def test_ensure_folder_disables_versioning_by_default(
+    client: SyncthingClient,
+    fake: FakeSyncthing,
+) -> None:
+    """Без политики отправляется пустой объект, снимающий прежнюю настройку."""
+    client.ensure_folder(FOLDER_ID, "Сервер", "D:/mc", FolderType.SEND_RECEIVE, ())
+
+    assert fake.folders[FOLDER_ID]["versioning"] == {
+        "type": "",
+        "params": {},
+        "cleanupIntervalS": 0,
+    }
+
+
+def test_ensure_folder_sends_versioning(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Политика версионирования попадает в тело запроса."""
+    versioning = SyncthingVersioning(
+        type="simple",
+        params={"keep": "7", "cleanupIntervalS": "3600"},
+        cleanup_interval_s=3600,
+    )
+
+    client.ensure_folder(
+        FOLDER_ID,
+        "Сервер",
+        "D:/mc",
+        FolderType.SEND_RECEIVE,
+        (),
+        versioning,
+    )
+
+    assert fake.folders[FOLDER_ID]["versioning"] == {
+        "type": "simple",
+        "params": {"keep": "7", "cleanupIntervalS": "3600"},
+        "cleanupIntervalS": 3600,
+    }
+
+
+def test_folder_from_dict_reads_versioning() -> None:
+    """Версионирование читается из ответа Syncthing."""
+    folder = SyncthingFolder.from_dict(
+        {
+            "id": FOLDER_ID,
+            "path": "D:/mc",
+            "devices": [{"deviceID": DEFAULT_DEVICE_ID}],
+            "versioning": {
+                "type": "staggered",
+                "params": {"maxAgeS": "86400"},
+                "cleanupIntervalS": 3600,
+            },
+        }
+    )
+
+    assert folder.versioning.type == "staggered"
+    assert folder.versioning.params == {"maxAgeS": "86400"}
+    assert folder.versioning.cleanup_interval_s == 3600
+
+
+def test_invalid_versioning_rejected() -> None:
+    """Некорректное описание версионирования не принимается."""
+    with pytest.raises(SyncEngineError, match="версионирования"):
+        SyncthingVersioning.from_dict({"type": 5})
+    with pytest.raises(SyncEngineError, match="версионирования"):
+        SyncthingVersioning.from_dict({"params": {"keep": 5}})
+    with pytest.raises(SyncEngineError, match="очистки"):
+        SyncthingVersioning.from_dict({"cleanupIntervalS": -1})
 
 
 def test_get_missing_folder_returns_none(client: SyncthingClient) -> None:

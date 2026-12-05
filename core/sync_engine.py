@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 from urllib.parse import quote
@@ -47,6 +47,77 @@ class SyncState(StrEnum):
 
 
 @dataclass(frozen=True)
+class SyncthingVersioning:
+    """Политика хранения предыдущих версий файлов в Syncthing.
+
+    Пустой ``type`` отключает версионирование: такой объект всегда
+    отправляется в запросе, чтобы снять ранее заданную политику.
+    """
+
+    type: str = ""
+    params: Mapping[str, str] = field(default_factory=dict)
+    cleanup_interval_s: int = 0
+
+    def validate(self) -> None:
+        """Проверяет тип, параметры и интервал очистки."""
+        if not isinstance(self.type, str):
+            raise SyncEngineError(tr("error.sync.versioning_type_invalid"))
+        if not isinstance(self.params, Mapping):
+            raise SyncEngineError(tr("error.sync.versioning_params_invalid"))
+        for key, value in self.params.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise SyncEngineError(tr("error.sync.versioning_params_invalid"))
+        if (
+            isinstance(self.cleanup_interval_s, bool)
+            or not isinstance(self.cleanup_interval_s, int)
+            or self.cleanup_interval_s < 0
+        ):
+            raise SyncEngineError(tr("error.sync.versioning_cleanup_invalid"))
+
+    def to_payload(self) -> dict[str, Any]:
+        """Тело запроса для Syncthing."""
+        return {
+            "type": self.type,
+            "params": dict(self.params),
+            "cleanupIntervalS": self.cleanup_interval_s,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> SyncthingVersioning:
+        if not isinstance(data, Mapping):
+            raise SyncEngineError(tr("error.sync.versioning_invalid"))
+
+        raw_type = data.get("type", "")
+        if not isinstance(raw_type, str):
+            raise SyncEngineError(tr("error.sync.versioning_type_invalid"))
+
+        raw_params = data.get("params", {})
+        if not isinstance(raw_params, Mapping):
+            raise SyncEngineError(tr("error.sync.versioning_params_invalid"))
+        params: dict[str, str] = {}
+        for key, value in raw_params.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise SyncEngineError(tr("error.sync.versioning_params_invalid"))
+            params[key] = value
+
+        cleanup_interval_s = data.get("cleanupIntervalS", 0)
+        if (
+            isinstance(cleanup_interval_s, bool)
+            or not isinstance(cleanup_interval_s, int)
+            or cleanup_interval_s < 0
+        ):
+            raise SyncEngineError(tr("error.sync.versioning_cleanup_invalid"))
+
+        versioning = cls(
+            type=raw_type,
+            params=params,
+            cleanup_interval_s=cleanup_interval_s,
+        )
+        versioning.validate()
+        return versioning
+
+
+@dataclass(frozen=True)
 class SyncthingFolder:
     """Папка в конфигурации Syncthing."""
 
@@ -56,9 +127,10 @@ class SyncthingFolder:
     type: FolderType
     devices: tuple[str, ...]
     paused: bool = False
+    versioning: SyncthingVersioning = field(default_factory=SyncthingVersioning)
 
     def validate(self) -> None:
-        """Проверяет идентификатор, путь и список устройств."""
+        """Проверяет идентификатор, путь, список устройств и версии."""
         _validate_folder_id(self.id)
         if not self.path:
             raise SyncEngineError(tr("error.sync.folder_empty_path", folder_id=self.id))
@@ -66,6 +138,7 @@ class SyncthingFolder:
             raise SyncEngineError(tr("error.sync.folder_no_devices", folder_id=self.id))
         for device_id in self.devices:
             normalize_device_id(device_id)
+        self.versioning.validate()
 
     def to_payload(self) -> dict[str, Any]:
         """Тело запроса для Syncthing."""
@@ -76,6 +149,7 @@ class SyncthingFolder:
             "type": self.type.value,
             "devices": [{"deviceID": device_id} for device_id in self.devices],
             "paused": self.paused,
+            "versioning": self.versioning.to_payload(),
         }
 
     @classmethod
@@ -120,6 +194,7 @@ class SyncthingFolder:
             type=folder_type,
             devices=tuple(devices),
             paused=bool(data.get("paused", False)),
+            versioning=SyncthingVersioning.from_dict(data.get("versioning", {})),
         )
         folder.validate()
         return folder
@@ -244,8 +319,9 @@ class SyncthingClient:
         path: str,
         folder_type: FolderType,
         device_ids: tuple[str, ...],
+        versioning: SyncthingVersioning | None = None,
     ) -> SyncthingFolder:
-        """Создаёт папку с локальным устройством и перечисленными пирами."""
+        """Создаёт папку с локальным устройством, пирами и версионированием."""
         devices = tuple(
             dict.fromkeys(
                 [self.my_device_id(), *(normalize_device_id(item) for item in device_ids)]
@@ -257,6 +333,7 @@ class SyncthingClient:
             path=path,
             type=folder_type,
             devices=devices,
+            versioning=versioning if versioning is not None else SyncthingVersioning(),
         )
         return self.upsert_folder(folder)
 

@@ -28,7 +28,7 @@ from core.peer_store import Peer, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
 from core.plugin_registry import PluginFailure, PluginRegistry
 from core.plugin_trust import PublisherTrustStore
-from core.sync_engine import FolderStatus, FolderType
+from core.sync_engine import FolderStatus, FolderType, SyncthingVersioning
 from tests.fakes.plugin_package import make_plugin_zip
 from ui.main_window import MainWindow
 
@@ -44,6 +44,7 @@ class FakeSyncthing:
     def __init__(self) -> None:
         self.devices: dict[str, str] = {}
         self.folders: dict[str, tuple[str, str, FolderType, tuple[str, ...]]] = {}
+        self.versioning: dict[str, SyncthingVersioning] = {}
         self.removed: list[str] = []
         self.scanned: list[str] = []
         self.overridden: list[str] = []
@@ -65,8 +66,10 @@ class FakeSyncthing:
         path: str,
         folder_type: FolderType,
         device_ids: tuple[str, ...],
+        versioning: SyncthingVersioning | None = None,
     ) -> object:
         self.folders[folder_id] = (label, path, folder_type, tuple(device_ids))
+        self.versioning[folder_id] = versioning or SyncthingVersioning()
         return object()
 
     def remove_folder(self, folder_id: str) -> None:
