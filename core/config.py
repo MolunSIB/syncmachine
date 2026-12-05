@@ -23,9 +23,10 @@ from core.i18n import tr
 from core.identity import is_valid_login
 from core.jsonio import read_json, write_json_atomic
 
-CONFIG_VERSION = 2
-# Версия 1 не знала о режимах папок: при чтении она мигрирует в текущую.
-SUPPORTED_CONFIG_VERSIONS = (1, CONFIG_VERSION)
+CONFIG_VERSION = 3
+# Версия 1 не знала о режимах папок, версия 2 — о версионировании:
+# при чтении они мигрируют в текущую.
+SUPPORTED_CONFIG_VERSIONS = (1, 2, CONFIG_VERSION)
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
 DEFAULT_TIMEOUT = 10.0
 
@@ -40,6 +41,117 @@ class FolderMode(StrEnum):
     SEND_RECEIVE = "sendreceive"
     SEND_ONLY = "sendonly"
     RECEIVE_ONLY = "receiveonly"
+
+
+class VersioningMode(StrEnum):
+    """Политика хранения предыдущих версий файлов в Syncthing.
+
+    Версионирование локально для каждого устройства: настройка не уходит
+    в ``_syncmeta``. ``none`` отключает хранение и повторяет прежнее поведение.
+    """
+
+    NONE = "none"
+    TRASHCAN = "trashcan"
+    SIMPLE = "simple"
+    STAGGERED = "staggered"
+
+
+VERSIONING_KEEP_MIN = 1
+VERSIONING_KEEP_MAX = 1000
+VERSIONING_MAX_AGE_DAYS_MIN = 1
+VERSIONING_MAX_AGE_DAYS_MAX = 3650
+VERSIONING_CLEANUP_HOURS_MIN = 1
+VERSIONING_CLEANUP_HOURS_MAX = 8760
+DEFAULT_VERSIONING_KEEP = 5
+DEFAULT_VERSIONING_MAX_AGE_DAYS = 30
+DEFAULT_VERSIONING_CLEANUP_HOURS = 24
+
+
+@dataclass
+class VersioningConfig:
+    """Параметры хранения предыдущих версий файлов."""
+
+    mode: VersioningMode = VersioningMode.NONE
+    keep: int = DEFAULT_VERSIONING_KEEP
+    max_age_days: int = DEFAULT_VERSIONING_MAX_AGE_DAYS
+    cleanup_interval_hours: int = DEFAULT_VERSIONING_CLEANUP_HOURS
+
+    def validate(self) -> None:
+        """Проверяет режим и числовые границы параметров."""
+        try:
+            self.mode = VersioningMode(self.mode)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(tr("error.config.versioning_mode_invalid", mode=self.mode)) from exc
+
+        _validate_int_range(
+            self.keep,
+            "error.config.versioning_keep_invalid",
+            VERSIONING_KEEP_MIN,
+            VERSIONING_KEEP_MAX,
+        )
+        _validate_int_range(
+            self.max_age_days,
+            "error.config.versioning_max_age_invalid",
+            VERSIONING_MAX_AGE_DAYS_MIN,
+            VERSIONING_MAX_AGE_DAYS_MAX,
+        )
+        _validate_int_range(
+            self.cleanup_interval_hours,
+            "error.config.versioning_cleanup_invalid",
+            VERSIONING_CLEANUP_HOURS_MIN,
+            VERSIONING_CLEANUP_HOURS_MAX,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "mode": VersioningMode(self.mode).value,
+            "keep": self.keep,
+            "max_age_days": self.max_age_days,
+            "cleanup_interval_hours": self.cleanup_interval_hours,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> VersioningConfig:
+        if not isinstance(data, Mapping):
+            raise ConfigError(tr("error.config.versioning_not_object"))
+
+        raw_mode = data.get("mode", VersioningMode.NONE.value)
+        if not isinstance(raw_mode, str):
+            raise ConfigError(tr("error.config.versioning_mode_invalid", mode=raw_mode))
+        try:
+            mode = VersioningMode(raw_mode)
+        except ValueError as exc:
+            raise ConfigError(tr("error.config.versioning_mode_invalid", mode=raw_mode)) from exc
+
+        config = cls(
+            mode=mode,
+            keep=_versioning_int(
+                data,
+                "keep",
+                DEFAULT_VERSIONING_KEEP,
+                "error.config.versioning_keep_invalid",
+                VERSIONING_KEEP_MIN,
+                VERSIONING_KEEP_MAX,
+            ),
+            max_age_days=_versioning_int(
+                data,
+                "max_age_days",
+                DEFAULT_VERSIONING_MAX_AGE_DAYS,
+                "error.config.versioning_max_age_invalid",
+                VERSIONING_MAX_AGE_DAYS_MIN,
+                VERSIONING_MAX_AGE_DAYS_MAX,
+            ),
+            cleanup_interval_hours=_versioning_int(
+                data,
+                "cleanup_interval_hours",
+                DEFAULT_VERSIONING_CLEANUP_HOURS,
+                "error.config.versioning_cleanup_invalid",
+                VERSIONING_CLEANUP_HOURS_MIN,
+                VERSIONING_CLEANUP_HOURS_MAX,
+            ),
+        )
+        config.validate()
+        return config
 
 
 _FOLDER_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -107,9 +219,10 @@ class FolderConfig:
     plugins: tuple[str, ...] = ()
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     mode: FolderMode = FolderMode.SEND_RECEIVE
+    versioning: VersioningConfig = field(default_factory=VersioningConfig)
 
     def validate(self) -> None:
-        """Проверяет идентификатор, путь, пиров, плагины и режим."""
+        """Проверяет идентификатор, путь, пиров, плагины, режим и версии."""
         if not _FOLDER_ID_PATTERN.fullmatch(self.folder_id):
             raise ConfigError(tr("error.config.folder_id_invalid", folder_id=self.folder_id))
         if not self.label.strip():
@@ -120,6 +233,9 @@ class FolderConfig:
             self.mode = FolderMode(self.mode)
         except (TypeError, ValueError) as exc:
             raise ConfigError(tr("error.config.folder_mode_invalid", mode=self.mode)) from exc
+        if not isinstance(self.versioning, VersioningConfig):
+            raise ConfigError(tr("error.config.versioning_not_object"))
+        self.versioning.validate()
 
         for login in self.peers:
             if not is_valid_login(login):
@@ -154,6 +270,7 @@ class FolderConfig:
             "plugins": list(self.plugins),
             "plugin_settings": self.plugin_settings,
             "mode": FolderMode(self.mode).value,
+            "versioning": self.versioning.to_dict(),
         }
 
     @classmethod
@@ -170,6 +287,7 @@ class FolderConfig:
             plugins=tuple(_optional_str_list(data, "plugins", folder_context)),
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             mode=_optional_folder_mode(data),
+            versioning=_optional_versioning(data),
         )
         folder.validate()
         return folder
@@ -428,6 +546,34 @@ def _optional_folder_mode(data: Mapping[str, object]) -> FolderMode:
         return FolderMode(value)
     except ValueError as exc:
         raise ConfigError(tr("error.config.folder_mode_invalid", mode=value)) from exc
+
+
+def _optional_versioning(data: Mapping[str, object]) -> VersioningConfig:
+    value = data.get("versioning", {})
+    if not isinstance(value, Mapping):
+        raise ConfigError(tr("error.config.versioning_not_object"))
+    return VersioningConfig.from_dict(value)
+
+
+def _versioning_int(
+    data: Mapping[str, object],
+    key: str,
+    default: int,
+    error_key: str,
+    minimum: int,
+    maximum: int,
+) -> int:
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(tr(error_key, min=minimum, max=maximum))
+    return value
+
+
+def _validate_int_range(value: object, error_key: str, minimum: int, maximum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(tr(error_key, min=minimum, max=maximum))
+    if value < minimum or value > maximum:
+        raise ConfigError(tr(error_key, min=minimum, max=maximum))
 
 
 def _require_str(data: Mapping[str, object], key: str, context: str) -> str:

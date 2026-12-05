@@ -17,6 +17,8 @@ from core.config import (
     FolderConfig,
     FolderMode,
     SyncthingConfig,
+    VersioningConfig,
+    VersioningMode,
     load_config,
     load_or_create_config,
     new_folder_id,
@@ -146,6 +148,33 @@ def test_old_version_is_migrated(tmp_path: Path) -> None:
     config = load_config(path)
     assert config.version == CONFIG_VERSION
     assert config.folders[0].mode is FolderMode.SEND_RECEIVE
+    assert config.folders[0].versioning.mode is VersioningMode.NONE
+
+
+def test_version_two_is_migrated(tmp_path: Path) -> None:
+    """Конфиг версии 2 читается и получает отключённое версионирование."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "folders": [
+                    {
+                        "folder_id": new_folder_id(),
+                        "label": "Сервер",
+                        "path": str(tmp_path / "server"),
+                        "mode": FolderMode.SEND_ONLY.value,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+    assert config.version == CONFIG_VERSION
+    assert config.folders[0].mode is FolderMode.SEND_ONLY
+    assert config.folders[0].versioning == VersioningConfig()
 
 
 def test_folder_mode_defaults_to_sendreceive(tmp_path: Path) -> None:
@@ -194,6 +223,119 @@ def test_folder_mode_type_checked_on_load(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     with pytest.raises(ConfigError, match="режим"):
+        load_config(path)
+
+
+def test_versioning_defaults_to_none(tmp_path: Path) -> None:
+    """По умолчанию предыдущие версии не хранятся."""
+    versioning = make_folder(tmp_path).versioning
+    assert versioning.mode is VersioningMode.NONE
+    assert versioning.keep == 5
+    assert versioning.max_age_days == 30
+    assert versioning.cleanup_interval_hours == 24
+
+
+def test_versioning_roundtrip(tmp_path: Path) -> None:
+    """Настройки версионирования сохраняются и читаются."""
+    config = AppConfig()
+    config.upsert_folder(
+        make_folder(
+            tmp_path,
+            versioning=VersioningConfig(
+                mode=VersioningMode.STAGGERED,
+                keep=12,
+                max_age_days=90,
+                cleanup_interval_hours=6,
+            ),
+        )
+    )
+
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+    versioning = loaded.folders[0].versioning
+    assert versioning.mode is VersioningMode.STAGGERED
+    assert versioning.keep == 12
+    assert versioning.max_age_days == 90
+    assert versioning.cleanup_interval_hours == 6
+
+
+def test_invalid_versioning_mode_rejected(tmp_path: Path) -> None:
+    """Неизвестный режим версионирования не принимается."""
+    folder = make_folder(tmp_path, versioning=VersioningConfig(mode="forever"))  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="версионирования"):
+        folder.validate()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("keep", 0),
+        ("keep", 1001),
+        ("keep", True),
+        ("keep", "5"),
+        ("max_age_days", 0),
+        ("max_age_days", 3651),
+        ("max_age_days", 1.5),
+        ("cleanup_interval_hours", 0),
+        ("cleanup_interval_hours", 8761),
+        ("cleanup_interval_hours", False),
+    ],
+)
+def test_invalid_versioning_values_rejected(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    """Числовые параметры версионирования проверяются по типу и диапазону."""
+    versioning = VersioningConfig()
+    setattr(versioning, field, value)
+    folder = make_folder(tmp_path, versioning=versioning)
+    with pytest.raises(ConfigError):
+        folder.validate()
+
+
+def test_versioning_must_be_object_on_load(tmp_path: Path) -> None:
+    """Поле versioning в файле должно быть объектом."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": CONFIG_VERSION,
+                "folders": [
+                    {
+                        "folder_id": new_folder_id(),
+                        "label": "Сервер",
+                        "path": str(tmp_path / "server"),
+                        "versioning": "simple",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="версионирования"):
+        load_config(path)
+
+
+def test_versioning_mode_type_checked_on_load(tmp_path: Path) -> None:
+    """Режим версионирования в файле должен быть строкой из допустимых."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": CONFIG_VERSION,
+                "folders": [
+                    {
+                        "folder_id": new_folder_id(),
+                        "label": "Сервер",
+                        "path": str(tmp_path / "server"),
+                        "versioning": {"mode": 5},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="версионирования"):
         load_config(path)
 
 
