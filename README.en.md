@@ -6,10 +6,11 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.1** — the Windows `.exe` and Linux `tar.gz` are ready;
+> Status: **version 0.1.2** — the Windows `.exe` and Linux `tar.gz` are ready;
 > the first-run wizard chooses directories and how Syncthing is installed, and
 > the application starts and stops managed Syncthing by itself. Folders now have
-> local “two-way”, “send only” and “receive only” modes.
+> local “two-way”, “send only” and “receive only” modes, plus file versioning
+> provided by Syncthing.
 
 ## Contents
 
@@ -87,6 +88,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 14c | Linux build | done |
 | 15 | README: Syncthing, Porthole, roles, custom plugins | done |
 | 16 | Local folder modes (`0.1.1`) | done |
+| 17 | File versioning (`0.1.2`) | done |
 
 ## How Syncthing works
 
@@ -150,6 +152,25 @@ The mode is chosen for each folder on each device separately and never goes into
 
 Pending changes are visible in the folder status. The `_syncmeta` service folder
 always stays two-way, otherwise metadata would stop converging between peers.
+
+### File versioning
+
+Each folder can enable Syncthing's built-in versioning. It keeps previous versions
+of changed files on this device and is not shared through `_syncmeta`: every peer
+has its own policy. Versioning is disabled by default.
+
+- **Off** (`none`) — previous versions are not kept.
+- **Trashcan** (`trashcan`) — replaced and deleted files go to `.stversions` and
+  are cleaned up on schedule.
+- **Simple copies** (`simple`) — keeps a configured number of recent versions of
+  each file.
+- **Staggered** (`staggered`) — keeps versions for a configured number of days
+  and gradually thins them out.
+
+The folder settings control the version count, retention period and cleanup
+interval. The `_syncmeta` service folder always runs without versioning, and the
+`.stversions` directory is excluded from the plugin manifest and is not treated
+as world content.
 
 ## Roles
 
@@ -463,8 +484,8 @@ list.
 Unpack and install without root:
 
 ```bash
-tar -xzf SyncMachine-0.1.1-linux-x64.tar.gz
-cd SyncMachine-0.1.1-linux-x64
+tar -xzf SyncMachine-0.1.2-linux-x64.tar.gz
+cd SyncMachine-0.1.2-linux-x64
 ./install.sh
 ```
 
