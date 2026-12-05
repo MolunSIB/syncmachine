@@ -256,6 +256,7 @@ def test_table_shows_folder(qtbot: QtBot, tmp_path: Path, app_home: Path) -> Non
         lambda: env.window.table.item(0, 4).text() == "Синхронизировано",
         timeout=5000,
     )
+    assert env.window.table.item(0, 6).text() == "Выкл."
 
 
 def test_add_folder_applies_and_saves(

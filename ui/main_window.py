@@ -85,7 +85,7 @@ from core.plugin_registry import (
 from core.plugin_trust import PublisherTrustStore
 from core.sync_engine import SyncState, SyncthingClient
 from ui.async_task import TaskRunner
-from ui.folder_dialog import FolderDialog, folder_mode_label
+from ui.folder_dialog import FolderDialog, folder_mode_label, versioning_summary
 from ui.notifications import NotificationStack, confirm
 from ui.peers_dialog import PeersDialog
 from ui.settings_dialog import SettingsDialog
@@ -433,7 +433,7 @@ class MainWindow(QMainWindow):
         self.empty_label.hide()
         layout.addWidget(self.empty_label)
 
-        self.table = QTableWidget(0, 6, page)
+        self.table = QTableWidget(0, 7, page)
         self.table.setHorizontalHeaderLabels(
             [
                 tr("ui.folder.label"),
@@ -442,6 +442,7 @@ class MainWindow(QMainWindow):
                 tr("ui.folder.plugins"),
                 tr("ui.main.status"),
                 tr("ui.folder.mode"),
+                tr("ui.folder.versioning"),
             ]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -758,6 +759,9 @@ class MainWindow(QMainWindow):
             mode_item = QTableWidgetItem(self._mode_label(folder.mode))
             mode_item.setToolTip(tr("ui.folder.mode_hint"))
             self.table.setItem(row, 5, mode_item)
+            versioning_item = QTableWidgetItem(versioning_summary(folder.versioning))
+            versioning_item.setToolTip(tr("ui.folder.versioning_hint"))
+            self.table.setItem(row, 6, versioning_item)
         self.table.blockSignals(False)
         self.table.resizeColumnsToContents()
 

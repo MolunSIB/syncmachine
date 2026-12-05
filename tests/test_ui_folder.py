@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QCheckBox, QDialog, QLineEdit, QSpinBox
 from pytestqt.qtbot import QtBot
 
-from core.config import FolderConfig, FolderMode
+from core.config import FolderConfig, FolderMode, VersioningConfig, VersioningMode
 from core.errors import ConfigError, PluginError
 from core.identity import generate_identity
 from core.peer_store import Peer, PeerStore
@@ -152,6 +152,83 @@ def test_edit_preserves_mode_and_allows_change(qtbot: QtBot, tmp_path: Path) -> 
     dialog.mode_combo.setCurrentIndex(index)
 
     assert dialog.collect_folder().mode is FolderMode.RECEIVE_ONLY
+
+
+def test_versioning_defaults_are_off(qtbot: QtBot, tmp_path: Path) -> None:
+    """Новая папка не хранит предыдущие версии, пока это не включено."""
+    peers, _, _ = make_peers(tmp_path)
+    dialog = FolderDialog([DemoPlugin()], peers)
+    qtbot.addWidget(dialog)
+    dialog.label_edit.setText("Мир")
+    dialog.path_edit.setText(str(tmp_path / "world"))
+
+    folder = dialog.collect_folder()
+
+    assert folder.versioning == VersioningConfig()
+    assert not dialog.versioning_keep_spin.isEnabled()
+    assert not dialog.versioning_max_age_spin.isEnabled()
+    assert not dialog.versioning_cleanup_spin.isEnabled()
+
+
+def test_versioning_controls_follow_mode(qtbot: QtBot, tmp_path: Path) -> None:
+    """Каждый режим включает только свои числовые параметры."""
+    peers, _, _ = make_peers(tmp_path)
+    dialog = FolderDialog([DemoPlugin()], peers)
+    qtbot.addWidget(dialog)
+
+    dialog.versioning_mode_combo.setCurrentIndex(
+        dialog.versioning_mode_combo.findData(VersioningMode.TRASHCAN.value)
+    )
+    assert not dialog.versioning_keep_spin.isEnabled()
+    assert not dialog.versioning_max_age_spin.isEnabled()
+    assert dialog.versioning_cleanup_spin.isEnabled()
+
+    dialog.versioning_mode_combo.setCurrentIndex(
+        dialog.versioning_mode_combo.findData(VersioningMode.SIMPLE.value)
+    )
+    assert dialog.versioning_keep_spin.isEnabled()
+    assert not dialog.versioning_max_age_spin.isEnabled()
+    assert dialog.versioning_cleanup_spin.isEnabled()
+
+    dialog.versioning_mode_combo.setCurrentIndex(
+        dialog.versioning_mode_combo.findData(VersioningMode.STAGGERED.value)
+    )
+    assert not dialog.versioning_keep_spin.isEnabled()
+    assert dialog.versioning_max_age_spin.isEnabled()
+    assert dialog.versioning_cleanup_spin.isEnabled()
+
+
+def test_edit_preserves_versioning_and_allows_change(qtbot: QtBot, tmp_path: Path) -> None:
+    """Настройки версионирования читаются из папки и сохраняются."""
+    peers, trusted, _ = make_peers(tmp_path)
+    folder = make_folder(
+        tmp_path,
+        trusted,
+        versioning=VersioningConfig(
+            mode=VersioningMode.STAGGERED,
+            keep=7,
+            max_age_days=14,
+            cleanup_interval_hours=6,
+        ),
+    )
+    dialog = FolderDialog([DemoPlugin()], peers, folder)
+    qtbot.addWidget(dialog)
+
+    assert dialog.versioning_mode_combo.currentData() == VersioningMode.STAGGERED.value
+    assert dialog.versioning_keep_spin.value() == 7
+    assert dialog.versioning_max_age_spin.value() == 14
+    assert dialog.versioning_cleanup_spin.value() == 6
+
+    dialog.versioning_mode_combo.setCurrentIndex(
+        dialog.versioning_mode_combo.findData(VersioningMode.SIMPLE.value)
+    )
+    dialog.versioning_keep_spin.setValue(3)
+
+    result = dialog.collect_folder().versioning
+    assert result.mode is VersioningMode.SIMPLE
+    assert result.keep == 3
+    assert result.max_age_days == 14
+    assert result.cleanup_interval_hours == 6
 
 
 def test_edit_preserves_id_and_values(qtbot: QtBot, tmp_path: Path) -> None:

@@ -31,7 +31,19 @@ from PySide6.QtWidgets import (
 )
 
 from core import paths
-from core.config import FolderConfig, FolderMode, new_folder_id
+from core.config import (
+    VERSIONING_CLEANUP_HOURS_MAX,
+    VERSIONING_CLEANUP_HOURS_MIN,
+    VERSIONING_KEEP_MAX,
+    VERSIONING_KEEP_MIN,
+    VERSIONING_MAX_AGE_DAYS_MAX,
+    VERSIONING_MAX_AGE_DAYS_MIN,
+    FolderConfig,
+    FolderMode,
+    VersioningConfig,
+    VersioningMode,
+    new_folder_id,
+)
 from core.errors import PluginError, SyncMachineError
 from core.i18n import tr
 from core.peer_store import Peer, PeerStatus
@@ -49,6 +61,18 @@ _FOLDER_MODE_KEYS = {
     FolderMode.RECEIVE_ONLY: "ui.folder.mode.receiveonly",
 }
 
+_VERSIONING_MODE_KEYS = {
+    VersioningMode.NONE: "ui.folder.versioning.none",
+    VersioningMode.TRASHCAN: "ui.folder.versioning.trashcan",
+    VersioningMode.SIMPLE: "ui.folder.versioning.simple",
+    VersioningMode.STAGGERED: "ui.folder.versioning.staggered",
+}
+
+_VERSIONING_SUMMARY_KEYS = {
+    VersioningMode.NONE: "ui.folder.versioning_summary.none",
+    VersioningMode.TRASHCAN: "ui.folder.versioning_summary.trashcan",
+}
+
 
 def folder_mode_label(mode: FolderMode | str) -> str:
     """Переводит режим папки в подпись для интерфейса."""
@@ -56,6 +80,24 @@ def folder_mode_label(mode: FolderMode | str) -> str:
         return tr(_FOLDER_MODE_KEYS[FolderMode(mode)])
     except (ValueError, KeyError):
         return str(mode)
+
+
+def versioning_mode_label(mode: VersioningMode | str) -> str:
+    """Переводит режим версионирования в подпись для интерфейса."""
+    try:
+        return tr(_VERSIONING_MODE_KEYS[VersioningMode(mode)])
+    except (ValueError, KeyError):
+        return str(mode)
+
+
+def versioning_summary(versioning: VersioningConfig) -> str:
+    """Короткое описание политики версионирования для таблицы."""
+    mode = VersioningMode(versioning.mode)
+    if mode is VersioningMode.SIMPLE:
+        return tr("ui.folder.versioning_summary.simple", count=versioning.keep)
+    if mode is VersioningMode.STAGGERED:
+        return tr("ui.folder.versioning_summary.staggered", days=versioning.max_age_days)
+    return tr(_VERSIONING_SUMMARY_KEYS[mode])
 
 
 class FolderDialog(QDialog):
@@ -107,6 +149,67 @@ class FolderDialog(QDialog):
         mode_hint.setWordWrap(True)
         mode_hint.setObjectName("hint")
 
+        current_versioning = folder.versioning if folder is not None else VersioningConfig()
+        self.versioning_mode_combo = QComboBox(self)
+        for versioning_mode in VersioningMode:
+            self.versioning_mode_combo.addItem(
+                versioning_mode_label(versioning_mode),
+                versioning_mode.value,
+            )
+        versioning_mode_index = self.versioning_mode_combo.findData(
+            VersioningMode(current_versioning.mode).value
+        )
+        if versioning_mode_index >= 0:
+            self.versioning_mode_combo.setCurrentIndex(versioning_mode_index)
+
+        self.versioning_keep_spin = QSpinBox(self)
+        self.versioning_keep_spin.setRange(VERSIONING_KEEP_MIN, VERSIONING_KEEP_MAX)
+        self.versioning_keep_spin.setValue(current_versioning.keep)
+        self.versioning_keep_spin.setToolTip(tr("ui.folder.versioning_keep_hint"))
+
+        self.versioning_max_age_spin = QSpinBox(self)
+        self.versioning_max_age_spin.setRange(
+            VERSIONING_MAX_AGE_DAYS_MIN,
+            VERSIONING_MAX_AGE_DAYS_MAX,
+        )
+        self.versioning_max_age_spin.setValue(current_versioning.max_age_days)
+        self.versioning_max_age_spin.setToolTip(tr("ui.folder.versioning_max_age_hint"))
+
+        self.versioning_cleanup_spin = QSpinBox(self)
+        self.versioning_cleanup_spin.setRange(
+            VERSIONING_CLEANUP_HOURS_MIN,
+            VERSIONING_CLEANUP_HOURS_MAX,
+        )
+        self.versioning_cleanup_spin.setValue(current_versioning.cleanup_interval_hours)
+        self.versioning_cleanup_spin.setToolTip(tr("ui.folder.versioning_cleanup_hint"))
+
+        self.versioning_hint = QLabel(tr("ui.folder.versioning_hint"), self)
+        self.versioning_hint.setWordWrap(True)
+        self.versioning_hint.setObjectName("hint")
+        self.versioning_recommend = QLabel("ⓘ", self)
+        self.versioning_recommend.setToolTip(tr("ui.folder.versioning_recommend"))
+        self.versioning_recommend.setObjectName("hint")
+
+        versioning_mode_row = QWidget(self)
+        versioning_mode_layout = QHBoxLayout(versioning_mode_row)
+        versioning_mode_layout.setContentsMargins(0, 0, 0, 0)
+        versioning_mode_layout.addWidget(self.versioning_mode_combo, 1)
+        versioning_mode_layout.addWidget(self.versioning_recommend)
+
+        versioning_group = QGroupBox(tr("ui.folder.versioning"), self)
+        versioning_form = QFormLayout(versioning_group)
+        versioning_form.addRow(tr("ui.folder.mode"), versioning_mode_row)
+        versioning_form.addRow(tr("ui.folder.versioning_keep"), self.versioning_keep_spin)
+        versioning_form.addRow(
+            tr("ui.folder.versioning_max_age"),
+            self.versioning_max_age_spin,
+        )
+        versioning_form.addRow(
+            tr("ui.folder.versioning_cleanup"),
+            self.versioning_cleanup_spin,
+        )
+        versioning_form.addRow(self.versioning_hint)
+
         form = QFormLayout()
         form.addRow(tr("ui.folder.label"), self.label_edit)
         form.addRow(tr("ui.folder.path"), path_row)
@@ -154,6 +257,7 @@ class FolderDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        layout.addWidget(versioning_group)
         layout.addWidget(peers_group)
         layout.addWidget(plugins_group)
         layout.addWidget(QLabel(tr("ui.folder.plugin_settings"), self))
@@ -162,7 +266,9 @@ class FolderDialog(QDialog):
         layout.addLayout(buttons)
 
         self.plugins_list.itemChanged.connect(self._on_plugin_changed)
+        self.versioning_mode_combo.currentIndexChanged.connect(self._update_versioning_state)
         self._rebuild_fields()
+        self._update_versioning_state()
 
     def collect_folder(self) -> FolderConfig:
         """Собирает папку из полей и проверяет её вместе с плагинами."""
@@ -198,6 +304,12 @@ class FolderDialog(QDialog):
             plugins=tuple(plugin_ids),
             plugin_settings=settings,
             mode=FolderMode(self.mode_combo.currentData()),
+            versioning=VersioningConfig(
+                mode=VersioningMode(self.versioning_mode_combo.currentData()),
+                keep=self.versioning_keep_spin.value(),
+                max_age_days=self.versioning_max_age_spin.value(),
+                cleanup_interval_hours=self.versioning_cleanup_spin.value(),
+            ),
         )
         folder.validate()
         return folder
@@ -285,6 +397,14 @@ class FolderDialog(QDialog):
 
     def _on_plugin_changed(self, _item: QListWidgetItem) -> None:
         self._rebuild_fields()
+
+    def _update_versioning_state(self) -> None:
+        """Включает только параметры, которые использует выбранный режим."""
+        mode = VersioningMode(self.versioning_mode_combo.currentData())
+        enabled = mode is not VersioningMode.NONE
+        self.versioning_keep_spin.setEnabled(mode is VersioningMode.SIMPLE)
+        self.versioning_max_age_spin.setEnabled(mode is VersioningMode.STAGGERED)
+        self.versioning_cleanup_spin.setEnabled(enabled)
 
     def _rebuild_fields(self) -> None:
         self._capture_settings()
