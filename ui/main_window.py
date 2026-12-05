@@ -60,6 +60,7 @@ from core.config import (
     load_config,
     save_config,
 )
+from core.conflicts import ConflictFile, ConflictScanReport, scan_conflicts
 from core.errors import SyncEngineError, SyncMachineError
 from core.folder_service import FolderService, SyncthingApi
 from core.i18n import get_locale, tr
@@ -85,6 +86,7 @@ from core.plugin_registry import (
 from core.plugin_trust import PublisherTrustStore
 from core.sync_engine import SyncState, SyncthingClient
 from ui.async_task import TaskRunner
+from ui.conflicts_dialog import ConflictDialog
 from ui.folder_dialog import FolderDialog, folder_mode_label, versioning_summary
 from ui.notifications import NotificationStack, confirm
 from ui.peers_dialog import PeersDialog
@@ -223,6 +225,7 @@ class MainWindow(QMainWindow):
         self._runner = TaskRunner(self)
         self._busy = False
         self._status_task = False
+        self._conflict_task = False
         self._last_status_error: str | None = None
         self._checks_available = False
         self._actions_available = False
@@ -378,6 +381,8 @@ class MainWindow(QMainWindow):
         self.remove_button = QPushButton(tr("ui.main.remove_folder"), page)
         self.scan_button = QPushButton(tr("ui.main.scan"), page)
         self.refresh_button = QPushButton(tr("ui.main.refresh"), page)
+        self.conflicts_button = QPushButton(tr("ui.main.conflicts"), page)
+        self.conflicts_button.setToolTip(tr("ui.main.conflicts_tooltip"))
         self.peers_button = QPushButton(tr("ui.main.peers"), page)
         self.settings_button = QPushButton(tr("ui.main.settings"), page)
         self.add_button.clicked.connect(self.add_folder)
@@ -385,6 +390,7 @@ class MainWindow(QMainWindow):
         self.remove_button.clicked.connect(self.remove_folder)
         self.scan_button.clicked.connect(self.scan_folder)
         self.refresh_button.clicked.connect(self.refresh_statuses)
+        self.conflicts_button.clicked.connect(lambda: self.open_conflicts())
         self.peers_button.clicked.connect(self.open_peers)
         self.settings_button.clicked.connect(self.open_settings)
         for button in (
@@ -393,6 +399,7 @@ class MainWindow(QMainWindow):
             self.remove_button,
             self.scan_button,
             self.refresh_button,
+            self.conflicts_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -1343,6 +1350,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         edit_action = menu.addAction(tr("ui.common.edit"))
         scan_action = menu.addAction(tr("ui.main.scan"))
+        conflicts_action = menu.addAction(tr("ui.main.conflicts_menu_folder"))
 
         mode_actions: dict[QAction, FolderMode] = {}
         mode_menu = menu.addMenu(tr("ui.main.folder_mode"))
@@ -1368,6 +1376,8 @@ class MainWindow(QMainWindow):
             self.edit_folder()
         elif chosen is scan_action:
             self.scan_folder()
+        elif chosen is conflicts_action:
+            self.open_conflicts(folder.folder_id if folder is not None else None)
         elif chosen in mode_actions:
             self.set_folder_mode(mode_actions[chosen])
         elif chosen is override_action:
@@ -1741,6 +1751,66 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self._show_status(tr("ui.main.scan_failed", error=message), error=True)
         self._notify_error(tr("ui.main.scan_failed", error=message))
+
+    # --- конфликтные копии -----------------------------------------------------
+
+    def open_conflicts(self, folder_id: str | None = None) -> None:
+        """Ищет конфликтные копии в фоне и открывает диалог.
+
+        Без ``folder_id`` проверяются все папки, с ним — только выбранная.
+        """
+        if self._conflict_task:
+            return
+        folders = tuple(self._config.folders)
+        if not folders:
+            self._show_status(tr("ui.main.no_folders"))
+            return
+        self._conflict_task = True
+        self._set_busy(True)
+        self._show_status(tr("ui.main.conflicts_scanning"))
+        self._runner.run(
+            lambda: scan_conflicts(folders, folder_id=folder_id),
+            on_success=lambda report: self._conflicts_ready(report, folders, folder_id),
+            on_error=self._conflicts_failed,
+        )
+
+    def _conflicts_ready(
+        self,
+        report: object,
+        folders: tuple[FolderConfig, ...],
+        folder_id: str | None,
+    ) -> None:
+        self._conflict_task = False
+        self._set_busy(False)
+        if not isinstance(report, ConflictScanReport):
+            self._task_failed(tr("ui.error.unexpected", error=report))
+            return
+        if report.conflicts:
+            self._show_status(tr("ui.main.conflicts_found", count=len(report.conflicts)))
+        elif report.failures:
+            self._show_status(
+                tr(
+                    "ui.main.conflicts_scan_failed",
+                    error="; ".join(report.failures),
+                ),
+                error=True,
+            )
+        else:
+            self._show_status(tr("ui.main.conflicts_none"))
+        dialog = ConflictDialog(
+            report,
+            scanner=lambda: scan_conflicts(folders, folder_id=folder_id),
+            parent=self,
+        )
+        dialog.resolved.connect(self._conflict_resolved)
+        dialog.exec()
+
+    def _conflicts_failed(self, message: str) -> None:
+        self._conflict_task = False
+        self._task_failed(tr("ui.main.conflicts_scan_failed", error=message))
+
+    def _conflict_resolved(self, conflict: ConflictFile) -> None:
+        self._show_status(tr("ui.conflicts.resolved", file=conflict.relative_path))
 
     # --- статусы Syncthing -----------------------------------------------------
 
@@ -2116,6 +2186,7 @@ class MainWindow(QMainWindow):
         self.edit_button.setEnabled(enabled and has_selection)
         self.remove_button.setEnabled(enabled and has_selection)
         self.scan_button.setEnabled(enabled and has_selection)
+        self.conflicts_button.setEnabled(enabled)
         self.run_checks_button.setEnabled(enabled and has_selection and self._checks_available)
         self.run_action_button.setEnabled(
             enabled
