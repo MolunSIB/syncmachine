@@ -148,6 +148,14 @@
     "error.sync.folder_id_invalid": "Invalid folder identifier: {folder_id}.",
     "error.sync.field_missing": "The {context} has no “{key}” field.",
 
+    "error.conflict.folder_missing": "The folder directory was not found: {path}",
+    "error.conflict.folder_failed": "Failed to check folder “{label}”: {error}",
+    "error.conflict.resolution_unknown": "Unknown conflict resolution: {resolution}.",
+    "error.conflict.invalid": "The file does not look like a Syncthing conflict copy: {path}",
+    "error.conflict.file_missing": "The conflict copy was already removed or is unavailable: {path}",
+    "error.conflict.original_directory": "The current file is a directory: {path}",
+    "error.conflict.resolve_failed": "Failed to resolve conflict {path}: {error}",
+
     "log.sync.folder_created": "Folder {folder_id} created in Syncthing",
     "log.sync.folder_updated": "Folder {folder_id} updated in Syncthing",
     "log.folder.saved": "Folder {folder_id} saved and published",
@@ -162,6 +170,9 @@
     "log.theme.unknown": "Unknown theme {theme}, using the default theme",
     "log.window.geometry_invalid": "The saved window geometry is invalid and will be reset",
     "log.window.save_failed": "Failed to save window state: {error}",
+    "log.conflict.folder_failed": "Failed to check conflicts in folder “{label}”: {error}",
+    "log.conflict.file_skipped": "Conflict file skipped: {path}: {error}",
+    "log.conflict.resolved": "Conflict resolved: {path} ({resolution})",
 
     "error.plugin.field_key_invalid": "Invalid plugin field key: {key}.",
     "error.plugin.field_title_empty": "Field “{key}” has an empty title.",

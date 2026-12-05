@@ -71,3 +71,7 @@ class SyncthingInstallError(SyncMachineError):
 
 class SyncthingProcessError(SyncMachineError):
     """Управляемый процесс Syncthing не запустился или не остановился."""
+
+
+class ConflictError(SyncMachineError):
+    """Конфликтную копию не удалось найти, проверить или разрешить."""

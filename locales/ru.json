@@ -148,6 +148,14 @@
     "error.sync.folder_id_invalid": "Некорректный идентификатор папки: {folder_id}.",
     "error.sync.field_missing": "В {context} отсутствует поле «{key}».",
 
+    "error.conflict.folder_missing": "Каталог папки не найден: {path}",
+    "error.conflict.folder_failed": "Не удалось проверить папку «{label}»: {error}",
+    "error.conflict.resolution_unknown": "Неизвестный способ разрешения конфликта: {resolution}.",
+    "error.conflict.invalid": "Файл не похож на конфликтную копию Syncthing: {path}",
+    "error.conflict.file_missing": "Конфликтная копия уже удалена или недоступна: {path}",
+    "error.conflict.original_directory": "Текущий файл оказался каталогом: {path}",
+    "error.conflict.resolve_failed": "Не удалось разрешить конфликт {path}: {error}",
+
     "log.sync.folder_created": "Папка {folder_id} создана в Syncthing",
     "log.sync.folder_updated": "Папка {folder_id} обновлена в Syncthing",
     "log.folder.saved": "Папка {folder_id} сохранена и опубликована",
@@ -162,6 +170,9 @@
     "log.theme.unknown": "Неизвестная тема {theme}, используется тема по умолчанию",
     "log.window.geometry_invalid": "Сохранённая геометрия окна некорректна и будет сброшена",
     "log.window.save_failed": "Не удалось сохранить состояние окна: {error}",
+    "log.conflict.folder_failed": "Не удалось проверить конфликты в папке «{label}»: {error}",
+    "log.conflict.file_skipped": "Конфликтный файл пропущен: {path}: {error}",
+    "log.conflict.resolved": "Конфликт разрешён: {path} ({resolution})",
 
     "error.plugin.field_key_invalid": "Некорректный ключ поля плагина: {key}.",
     "error.plugin.field_title_empty": "У поля «{key}» пустое название.",
