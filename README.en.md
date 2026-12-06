@@ -6,7 +6,7 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.4** — the Windows `.exe` is ready; the Linux build is
+> Status: **version 0.1.5** — the Windows `.exe` is ready; the Linux build is
 > not published in this release, but the build tools are preserved. The
 > first-run wizard chooses directories and how Syncthing is installed, and the
 > application starts and stops managed Syncthing by itself. Folders have local
@@ -92,6 +92,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 17 | File versioning (`0.1.2`) | done |
 | 18 | Conflict copy resolution (`0.1.3`) | done |
 | 19 | Version history and restore (`0.1.4`) | done |
+| 20 | Syncthing 2.x compatibility (`0.1.5`) | done |
 
 ## How Syncthing works
 

@@ -485,11 +485,24 @@ class SyncthingClient:
             )
         if response.status_code == 204:
             return None
+        if method != "GET" and not response.text.strip():
+            # Syncthing 2.x отвечает 200 без тела на изменение конфигурации,
+            # сканирование и другие команды. Это успех, а не ошибка JSON.
+            return None
 
         try:
             return response.json()
         except ValueError as exc:
-            raise SyncEngineError(tr("error.sync.json_invalid")) from exc
+            logger.warning(
+                tr(
+                    "log.sync.non_json",
+                    method=method,
+                    url=url,
+                    code=response.status_code,
+                    text=_short(response.text),
+                )
+            )
+            raise SyncEngineError(tr("error.sync.json_invalid", url=url)) from exc
 
 
 def normalize_device_id(value: str) -> str:

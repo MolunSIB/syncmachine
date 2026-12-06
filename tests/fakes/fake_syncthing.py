@@ -27,6 +27,8 @@ class FakeResponse:
         return json.dumps(self.payload, ensure_ascii=False)
 
     def json(self) -> Any:
+        if self.payload is None:
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
         return self.payload
 
 
@@ -100,7 +102,8 @@ class FakeSyncthing:
             "/rest/db/override",
             "/rest/db/revert",
         ):
-            return FakeResponse(200, {})
+            # Syncthing 2.x подтверждает команды ответом 200 без тела.
+            return FakeResponse(200)
         return FakeResponse(404, {"error": "not found"})
 
     def _folder(self, method: str, folder_id: str, body: Any) -> FakeResponse:
@@ -113,18 +116,18 @@ class FakeSyncthing:
             payload = dict(body or {})
             payload["id"] = folder_id
             self.folders[folder_id] = payload
-            return FakeResponse(200, payload)
+            return FakeResponse(200)
         if method == "PATCH":
             folder = self.folders.get(folder_id)
             if folder is None:
                 return FakeResponse(404, {"error": "no such folder"})
             folder.update(body or {})
-            return FakeResponse(200, folder)
+            return FakeResponse(200)
         if method == "DELETE":
             if folder_id not in self.folders:
                 return FakeResponse(404, {"error": "no such folder"})
             del self.folders[folder_id]
-            return FakeResponse(200, {})
+            return FakeResponse(200)
         return FakeResponse(405, {"error": "method not allowed"})
 
     def _device(self, method: str, device_id: str, body: Any) -> FakeResponse:
@@ -137,11 +140,11 @@ class FakeSyncthing:
             payload = dict(body or {})
             payload["deviceID"] = device_id
             self.devices[device_id] = payload
-            return FakeResponse(200, payload)
+            return FakeResponse(200)
         if method == "PATCH":
             device = self.devices.get(device_id)
             if device is None:
                 return FakeResponse(404, {"error": "no such device"})
             device.update(body or {})
-            return FakeResponse(200, device)
+            return FakeResponse(200)
         return FakeResponse(405, {"error": "method not allowed"})

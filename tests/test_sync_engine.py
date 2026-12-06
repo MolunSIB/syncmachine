@@ -15,7 +15,7 @@ from core.sync_engine import (
     SyncthingVersioning,
     normalize_device_id,
 )
-from tests.fakes.fake_syncthing import DEFAULT_DEVICE_ID, FakeSyncthing
+from tests.fakes.fake_syncthing import DEFAULT_DEVICE_ID, FakeResponse, FakeSyncthing
 
 REMOTE_DEVICE = "-".join(["BBBBBBB"] * 8)
 FOLDER_ID = "0123456789abcdef0123456789abcdef"
@@ -42,6 +42,16 @@ class FailingSession:
 
     def request(self, *args: object, **kwargs: object) -> None:
         raise self._error
+
+
+class StaticSession:
+    """Сессия, которая всегда возвращает один и тот же ответ."""
+
+    def __init__(self, response: FakeResponse) -> None:
+        self._response = response
+
+    def request(self, *args: object, **kwargs: object) -> FakeResponse:
+        return self._response
 
 
 def test_my_device_id(client: SyncthingClient) -> None:
@@ -337,6 +347,33 @@ def test_override_and_revert(client: SyncthingClient, fake: FakeSyncthing) -> No
     calls = [(item["method"], item["path"]) for item in fake.requests]
     assert ("POST", "/rest/db/override") in calls
     assert ("POST", "/rest/db/revert") in calls
+
+
+def test_empty_success_body_is_accepted() -> None:
+    """Syncthing 2.x подтверждает команды пустым ответом 200."""
+    config = SyncthingConfig(url="http://127.0.0.1:8384", api_key="key", timeout=5)
+    client = SyncthingClient(config, session=StaticSession(FakeResponse(200)))
+
+    assert client.scan_folder(FOLDER_ID) is None
+
+
+def test_non_json_success_body_reports_endpoint() -> None:
+    """Не-JSON ответ остаётся ошибкой и показывает проблемный адрес."""
+    config = SyncthingConfig(url="http://127.0.0.1:8384", api_key="key", timeout=5)
+    response = FakeResponse(200, body_text="<html>not json</html>")
+    client = SyncthingClient(config, session=StaticSession(response))
+
+    with pytest.raises(SyncEngineError, match="/rest/db/scan"):
+        client.scan_folder(FOLDER_ID)
+
+
+def test_empty_get_body_is_still_an_error() -> None:
+    """Пустой ответ на чтение не маскируется под успех."""
+    config = SyncthingConfig(url="http://127.0.0.1:8384", api_key="key", timeout=5)
+    client = SyncthingClient(config, session=StaticSession(FakeResponse(200)))
+
+    with pytest.raises(SyncEngineError, match="/rest/system/status"):
+        client.my_device_id()
 
 
 def test_receive_only_changes_make_out_of_sync(

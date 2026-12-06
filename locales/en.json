@@ -140,7 +140,7 @@
     "error.sync.connections_invalid": "Syncthing returned an invalid system/connections response.",
     "error.sync.api_key_rejected": "Syncthing rejected the request: check the API key in the settings.",
     "error.sync.http_error": "Syncthing returned HTTP {code}: {text}",
-    "error.sync.json_invalid": "Syncthing returned a response that could not be parsed as JSON.",
+    "error.sync.json_invalid": "Syncthing returned a response that could not be parsed as JSON: {url}",
     "error.sync.timeout": "Syncthing did not respond within {timeout} s: {url}",
     "error.sync.unavailable": "Syncthing is unavailable at {url}. Is it running?",
     "error.sync.request_failed": "Failed to contact Syncthing: {error}",
@@ -168,6 +168,7 @@
 
     "log.sync.folder_created": "Folder {folder_id} created in Syncthing",
     "log.sync.folder_updated": "Folder {folder_id} updated in Syncthing",
+    "log.sync.non_json": "Syncthing returned a non-JSON response: {method} {url} (HTTP {code}): {text}",
     "log.folder.saved": "Folder {folder_id} saved and published",
     "log.folder.removed": "Folder {folder_id} removed",
     "log.folder.reconciled": "Folders reconciled: {count}",

@@ -140,7 +140,7 @@
     "error.sync.connections_invalid": "Syncthing вернул некорректный ответ system/connections.",
     "error.sync.api_key_rejected": "Syncthing отклонил запрос: проверьте API-ключ в настройках.",
     "error.sync.http_error": "Syncthing вернул HTTP {code}: {text}",
-    "error.sync.json_invalid": "Syncthing вернул ответ, который не удалось разобрать как JSON.",
+    "error.sync.json_invalid": "Syncthing вернул ответ, который не удалось разобрать как JSON: {url}",
     "error.sync.timeout": "Syncthing не ответил за {timeout} с: {url}",
     "error.sync.unavailable": "Syncthing недоступен по адресу {url}. Запущен ли он?",
     "error.sync.request_failed": "Ошибка обращения к Syncthing: {error}",
@@ -168,6 +168,7 @@
 
     "log.sync.folder_created": "Папка {folder_id} создана в Syncthing",
     "log.sync.folder_updated": "Папка {folder_id} обновлена в Syncthing",
+    "log.sync.non_json": "Syncthing вернул не-JSON ответ: {method} {url} (HTTP {code}): {text}",
     "log.folder.saved": "Папка {folder_id} сохранена и опубликована",
     "log.folder.removed": "Папка {folder_id} удалена",
     "log.folder.reconciled": "Согласовано папок: {count}",
