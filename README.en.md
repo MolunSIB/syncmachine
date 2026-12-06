@@ -6,12 +6,12 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.3** — the Windows `.exe` is ready; the Linux build is
+> Status: **version 0.1.4** — the Windows `.exe` is ready; the Linux build is
 > not published in this release, but the build tools are preserved. The
 > first-run wizard chooses directories and how Syncthing is installed, and the
 > application starts and stops managed Syncthing by itself. Folders have local
-> “two-way”, “send only” and “receive only” modes, file versioning and conflict
-> copy resolution provided by Syncthing.
+> “two-way”, “send only” and “receive only” modes, file versioning, version
+> history with restore, and conflict copy resolution provided by Syncthing.
 
 ## Contents
 
@@ -91,6 +91,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 16 | Local folder modes (`0.1.1`) | done |
 | 17 | File versioning (`0.1.2`) | done |
 | 18 | Conflict copy resolution (`0.1.3`) | done |
+| 19 | Version history and restore (`0.1.4`) | done |
 
 ## How Syncthing works
 
@@ -173,6 +174,20 @@ The folder settings control the version count, retention period and cleanup
 interval. The `_syncmeta` service folder always runs without versioning, and the
 `.stversions` directory is excluded from the plugin manifest and is not treated
 as world content.
+
+### Version history
+
+The “History” button searches saved versions in all folders, while the
+context-menu action checks only the selected folder. The dialog groups versions
+by original file and shows the time, size, version file name and type. It
+supports both `~YYYYMMDD-HHMMSS` tags used by the simple and staggered policies
+and untagged trash-can files.
+
+Restoring replaces the current file with the selected version while keeping the
+previous contents as a new version, so the rollback can itself be rolled back.
+If the current file is missing, it is created. A single version can be deleted
+to free space. The scan and file operations run in the background; the history
+is stored on this device only and is not synchronized with peers.
 
 ### Conflict copies
 

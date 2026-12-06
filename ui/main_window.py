@@ -85,6 +85,7 @@ from core.plugin_registry import (
 )
 from core.plugin_trust import PublisherTrustStore
 from core.sync_engine import SyncState, SyncthingClient
+from core.versions import FileVersion, VersionScanReport, scan_versions
 from ui.async_task import TaskRunner
 from ui.conflicts_dialog import ConflictDialog
 from ui.folder_dialog import FolderDialog, folder_mode_label, versioning_summary
@@ -93,6 +94,7 @@ from ui.peers_dialog import PeersDialog
 from ui.settings_dialog import SettingsDialog
 from ui.settings_drawer import SettingsDrawer
 from ui.theme import build_stylesheet, resolve_theme, status_color
+from ui.versions_dialog import VersionsDialog
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +228,7 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._status_task = False
         self._conflict_task = False
+        self._version_task = False
         self._last_status_error: str | None = None
         self._checks_available = False
         self._actions_available = False
@@ -383,6 +386,8 @@ class MainWindow(QMainWindow):
         self.refresh_button = QPushButton(tr("ui.main.refresh"), page)
         self.conflicts_button = QPushButton(tr("ui.main.conflicts"), page)
         self.conflicts_button.setToolTip(tr("ui.main.conflicts_tooltip"))
+        self.versions_button = QPushButton(tr("ui.main.versions"), page)
+        self.versions_button.setToolTip(tr("ui.main.versions_tooltip"))
         self.peers_button = QPushButton(tr("ui.main.peers"), page)
         self.settings_button = QPushButton(tr("ui.main.settings"), page)
         self.add_button.clicked.connect(self.add_folder)
@@ -391,6 +396,7 @@ class MainWindow(QMainWindow):
         self.scan_button.clicked.connect(self.scan_folder)
         self.refresh_button.clicked.connect(self.refresh_statuses)
         self.conflicts_button.clicked.connect(lambda: self.open_conflicts())
+        self.versions_button.clicked.connect(lambda: self.open_versions())
         self.peers_button.clicked.connect(self.open_peers)
         self.settings_button.clicked.connect(self.open_settings)
         for button in (
@@ -400,6 +406,7 @@ class MainWindow(QMainWindow):
             self.scan_button,
             self.refresh_button,
             self.conflicts_button,
+            self.versions_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -1351,6 +1358,7 @@ class MainWindow(QMainWindow):
         edit_action = menu.addAction(tr("ui.common.edit"))
         scan_action = menu.addAction(tr("ui.main.scan"))
         conflicts_action = menu.addAction(tr("ui.main.conflicts_menu_folder"))
+        versions_action = menu.addAction(tr("ui.main.versions_menu_folder"))
 
         mode_actions: dict[QAction, FolderMode] = {}
         mode_menu = menu.addMenu(tr("ui.main.folder_mode"))
@@ -1378,6 +1386,8 @@ class MainWindow(QMainWindow):
             self.scan_folder()
         elif chosen is conflicts_action:
             self.open_conflicts(folder.folder_id if folder is not None else None)
+        elif chosen is versions_action:
+            self.open_versions(folder.folder_id if folder is not None else None)
         elif chosen in mode_actions:
             self.set_folder_mode(mode_actions[chosen])
         elif chosen is override_action:
@@ -1812,6 +1822,69 @@ class MainWindow(QMainWindow):
     def _conflict_resolved(self, conflict: ConflictFile) -> None:
         self._show_status(tr("ui.conflicts.resolved", file=conflict.relative_path))
 
+    # --- история версий --------------------------------------------------------
+
+    def open_versions(self, folder_id: str | None = None) -> None:
+        """Ищет прежние версии в фоне и открывает историю.
+
+        Без ``folder_id`` проверяются все папки, с ним — только выбранная.
+        """
+        if self._version_task:
+            return
+        folders = tuple(self._config.folders)
+        if not folders:
+            self._show_status(tr("ui.main.no_folders"))
+            return
+        self._version_task = True
+        self._set_busy(True)
+        self._show_status(tr("ui.main.versions_scanning"))
+        self._runner.run(
+            lambda: scan_versions(folders, folder_id=folder_id),
+            on_success=lambda report: self._versions_ready(report, folders, folder_id),
+            on_error=self._versions_failed,
+        )
+
+    def _versions_ready(
+        self,
+        report: object,
+        folders: tuple[FolderConfig, ...],
+        folder_id: str | None,
+    ) -> None:
+        self._version_task = False
+        self._set_busy(False)
+        if not isinstance(report, VersionScanReport):
+            self._task_failed(tr("ui.error.unexpected", error=report))
+            return
+        if report.versions:
+            self._show_status(tr("ui.main.versions_found", count=len(report.versions)))
+        elif report.failures:
+            self._show_status(
+                tr(
+                    "ui.main.versions_scan_failed",
+                    error="; ".join(report.failures),
+                ),
+                error=True,
+            )
+        else:
+            self._show_status(tr("ui.main.versions_none"))
+        dialog = VersionsDialog(
+            report,
+            scanner=lambda: scan_versions(folders, folder_id=folder_id),
+            parent=self,
+        )
+        dialog.changed.connect(self._version_changed)
+        dialog.exec()
+
+    def _versions_failed(self, message: str) -> None:
+        self._version_task = False
+        self._task_failed(tr("ui.main.versions_scan_failed", error=message))
+
+    def _version_changed(self, operation: str, version: object) -> None:
+        if not isinstance(version, FileVersion):
+            return
+        key = "ui.versions.restored" if operation == "restore" else "ui.versions.deleted"
+        self._show_status(tr(key, file=version.original_relative))
+
     # --- статусы Syncthing -----------------------------------------------------
 
     def refresh_statuses(self) -> None:
@@ -2187,6 +2260,7 @@ class MainWindow(QMainWindow):
         self.remove_button.setEnabled(enabled and has_selection)
         self.scan_button.setEnabled(enabled and has_selection)
         self.conflicts_button.setEnabled(enabled)
+        self.versions_button.setEnabled(enabled)
         self.run_checks_button.setEnabled(enabled and has_selection and self._checks_available)
         self.run_action_button.setEnabled(
             enabled

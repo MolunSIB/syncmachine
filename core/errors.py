@@ -75,3 +75,7 @@ class SyncthingProcessError(SyncMachineError):
 
 class ConflictError(SyncMachineError):
     """Конфликтную копию не удалось найти, проверить или разрешить."""
+
+
+class VersionError(SyncMachineError):
+    """Прежнюю версию файла не удалось найти, проверить или восстановить."""
