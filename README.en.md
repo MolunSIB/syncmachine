@@ -111,7 +111,7 @@ window anymore.
 
 ## Requirements
 
-- Python 3.11+ to run from source
+- Python 3.11–3.13 to run from source: PySide6 is pinned below 6.9
 - Windows 10/11 x64 is the primary platform; Linux x86_64/arm64 is secondary
 - Syncthing is optional at install time: the wizard can use a bundled copy, an
   existing executable, or download the latest release from GitHub
@@ -138,7 +138,8 @@ plugins/         extensions; plugins/minecraft is the required example
 assets/          application icon
 licenses/        license texts and third-party notices
 packaging/       .desktop file and Linux install script
-tools/           exe and tar.gz builds, Syncthing download, plugin zip signing
+tools/           exe, tar.gz and Arch environment builds, Syncthing download,
+                 plugin zip signing
 ui/              PySide6 user interface
 tests/           pytest; tests/fakes contain a fake Syncthing API and package factory
 SyncMachine.spec PyInstaller: a single file with bundled Syncthing
@@ -587,6 +588,7 @@ plugin manager.
 ## Linux build
 
 ```bash
+python -m pip install -e ".[dev,build]"
 python tools/fetch_syncthing.py
 python tools/build_linux.py
 python tools/build_release.py --skip-build
@@ -597,7 +599,32 @@ python tools/build_release.py --skip-build
 `SyncMachine.desktop`, `install.sh`, the icon and license texts. The architecture
 is detected automatically: `x64` for x86_64 and `arm64` for aarch64. Syncthing is
 downloaded for the current platform and verified against the signed checksum
-list.
+list. PyInstaller is part of the `build` dependency group.
+
+### Building on Arch Linux
+
+Arch Linux currently ships Python 3.14, while PySide6 below 6.9 only supports
+3.9–3.13, so the application cannot be built with the system interpreter. The
+helper script creates a separate environment on a supported Python, using `uv`
+from the official Arch repositories:
+
+```bash
+bash tools/build_arch.sh --install-deps   # first run: packages, Python 3.13
+bash tools/build_arch.sh                  # regular build
+```
+
+`--install-deps` installs `base-devel`, `python`, `uv` and the Qt libraries
+(`libxkbcommon`, `libxcb`, `xcb-util-*`, `mesa`, `fontconfig`) through `pacman`.
+The script creates the `.venv-arch` environment, installs the dependencies from
+`pyproject.toml` together with PyInstaller and runs `tools/build_linux.py`. The
+artifact appears in `dist/`; the script prints its size and SHA-256.
+
+The build links against the Arch glibc, so the archive targets Arch and other
+recent distributions first. Verify the archive:
+
+```bash
+sha256sum dist/SyncMachine-*-linux-*.tar.gz
+```
 
 Unpack and install without root:
 
@@ -611,4 +638,5 @@ The script copies the application and `.desktop` file into `~/.local` (the
 directory can be changed with `PREFIX`). Removal is handled by
 `~/.local/share/syncmachine/uninstall.sh`. The build is also checked in GitHub
 Actions on `ubuntu-latest`; the workflow runs tests, `ruff`, `mypy` and publishes
-the Linux artifact.
+the Linux artifact. The Arch path is additionally built in an
+`archlinux:latest` container on every push to `main`.

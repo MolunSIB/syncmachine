@@ -7,7 +7,7 @@ name = "syncmachine"
 version = "0.1.6"
 description = "Универсальный синхронизатор папок с расширяемой архитектурой плагинов"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "PySide6>=6.6,<6.9",
     "requests>=2.31,<3",
@@ -23,6 +23,9 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.10",
 ]
+build = [
+    "pyinstaller>=6.11,<7",
+]
 
 [tool.setuptools]
 packages = ["core", "plugins", "plugins.minecraft", "ui"]
@@ -37,7 +40,7 @@ addopts = "-ra"
 line-length = 100
 target-version = "py311"
 src = ["."]
-extend-exclude = [".venv", "build", "dist"]
+extend-exclude = [".venv", ".venv-arch", "build", "dist"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]

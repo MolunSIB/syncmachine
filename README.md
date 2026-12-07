@@ -109,7 +109,7 @@
 
 ## Требования
 
-- Python 3.11+ для запуска из исходников
+- Python 3.11–3.13 для запуска из исходников: PySide6 закреплён ниже 6.9
 - Windows 10/11 x64 — основная платформа; Linux x86_64/arm64 — вторичная
 - Syncthing в поставке не обязателен: мастер умеет использовать встроенную
   копию, существующий исполняемый файл или скачать последнюю версию с GitHub
@@ -136,7 +136,7 @@ plugins/         расширения; plugins/minecraft — обязатель�
 assets/          иконка приложения
 licenses/        тексты лицензий и сведения о сторонних компонентах
 packaging/       .desktop и скрипт установки для Linux
-tools/           сборка exe и tar.gz, загрузка Syncthing, подпись zip-пакетов
+tools/           сборка exe, tar.gz, Arch-окружение, загрузка Syncthing, подпись
 ui/              PySide6-интерфейс
 tests/           pytest; tests/fakes — фейковый Syncthing API и фабрика пакетов
 SyncMachine.spec PyInstaller: один файл со встроенным Syncthing
@@ -584,6 +584,7 @@ python tools/build_release.py --skip-build
 ## Сборка Linux
 
 ```bash
+python -m pip install -e ".[dev,build]"
 python tools/fetch_syncthing.py
 python tools/build_linux.py
 python tools/build_release.py --skip-build
@@ -594,6 +595,32 @@ python tools/build_release.py --skip-build
 `SyncMachine.desktop`, `install.sh`, иконкой и текстами лицензий. Архитектура
 определяется автоматически: `x64` для x86_64 и `arm64` для aarch64. Syncthing
 скачивается для текущей платформы и проверяется по подписанному списку сумм.
+PyInstaller входит в группу зависимостей `build`.
+
+### Сборка на Arch Linux
+
+Системный Python в Arch Linux сейчас 3.14, а PySide6 ниже 6.9 поддерживает
+только 3.9–3.13, поэтому собрать приложение системным интерпретатором нельзя.
+Готовый скрипт создаёт отдельное окружение на поддерживаемом Python — через
+`uv` из официального репозитория Arch:
+
+```bash
+bash tools/build_arch.sh --install-deps   # первый раз: пакеты, Python 3.13
+bash tools/build_arch.sh                  # обычная сборка
+```
+
+`--install-deps` устанавливает через `pacman` пакеты `base-devel`, `python`,
+`uv` и библиотеки Qt (`libxkbcommon`, `libxcb`, `xcb-util-*`, `mesa`,
+`fontconfig`). Скрипт создаёт окружение `.venv-arch`, ставит зависимости из
+`pyproject.toml` вместе с PyInstaller и запускает `tools/build_linux.py`.
+Артефакт появляется в `dist/`, скрипт печатает его размер и SHA-256.
+
+Сборка линкуется с glibc из Arch, поэтому такой архив рассчитан в первую
+очередь на Arch и другие свежие дистрибутивы. Проверить архив:
+
+```bash
+sha256sum dist/SyncMachine-*-linux-*.tar.gz
+```
 
 Распаковка и установка без прав root:
 
@@ -606,4 +633,6 @@ cd SyncMachine-0.1.3-linux-x64
 Скрипт копирует приложение и `.desktop` в `~/.local` (каталог можно изменить
 через `PREFIX`). Удаление выполняет `~/.local/share/syncmachine/uninstall.sh`.
 Сборка также проверяется в GitHub Actions на `ubuntu-latest`; workflow
-запускает тесты, `ruff`, `mypy` и публикует Linux-артефакт.
+запускает тесты, `ruff`, `mypy` и публикует Linux-артефакт. Путь для Arch
+отдельно собирается в контейнере `archlinux:latest` на каждом коммите в
+`main`.

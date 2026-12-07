@@ -79,7 +79,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]" pyinstaller
+          python -m pip install -e ".[dev,build]"
 
       - name: Fetch Syncthing
         run: python tools/fetch_syncthing.py
@@ -91,5 +91,34 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SyncMachine-linux
+          path: dist/SyncMachine-*-linux-*.tar.gz
+          if-no-files-found: error
+
+  arch-build:
+    name: Build on Arch Linux
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git python uv ca-certificates \
+            libxkbcommon libxkbcommon-x11 libxcb \
+            xcb-util-cursor xcb-util-image xcb-util-keysyms \
+            xcb-util-renderutil xcb-util-wm mesa fontconfig freetype2
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build tar.gz
+        run: bash tools/build_arch.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SyncMachine-linux-arch
           path: dist/SyncMachine-*-linux-*.tar.gz
           if-no-files-found: error

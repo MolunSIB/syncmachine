@@ -52,6 +52,7 @@ EXPECTED_PATHS = [
     "plugins/minecraft/plugin.py",
     "ui/main_window.py",
     "tests/fakes/fake_syncthing.py",
+    "tools/build_arch.sh",
 ]
 
 
@@ -78,7 +79,7 @@ def test_pyproject_is_valid_toml() -> None:
     """pyproject.toml читается и содержит обязательные поля."""
     data = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["name"] == "syncmachine"
-    assert data["project"]["requires-python"] == ">=3.11"
+    assert data["project"]["requires-python"] == ">=3.11,<3.14"
     assert data["tool"]["pytest"]["ini_options"]["pythonpath"] == ["."]
 
 
