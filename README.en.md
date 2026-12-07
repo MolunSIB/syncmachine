@@ -603,10 +603,10 @@ list. PyInstaller is part of the `build` dependency group.
 
 ### Building on Arch Linux
 
-Arch Linux currently ships Python 3.14, while PySide6 below 6.9 only supports
-3.9–3.13, so the application cannot be built with the system interpreter. The
-helper script creates a separate environment on a supported Python, using `uv`
-from the official Arch repositories:
+Arch Linux ships a Python newer than 3.13 (3.14 at the time of writing), while
+PySide6 below 6.9 only supports 3.9–3.13, so the application cannot be built with
+the system interpreter. The helper script creates a separate environment on a
+supported Python, using `uv` from the official Arch repositories:
 
 ```bash
 bash tools/build_arch.sh --install-deps   # first run: packages, Python 3.13
