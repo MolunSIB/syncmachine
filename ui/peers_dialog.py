@@ -1,17 +1,18 @@
-"""Список пиров, управление доверием и коды приглашения.
+"""Управление пирами: таблица, доверие и коды приглашения.
 
-Все сетевые операции (получение device ID Syncthing) идут в фоне. Записи
-хранилища пиров невелики, но тоже выполняются через пул задач, чтобы
+``PeersPanel`` — самостоятельная панель, которую показывает левая вкладка
+«Пиры». ``PeersDialog`` оставлен как обёртка для прежнего сценария открытия
+отдельным окном. Все сетевые операции и записи хранилища идут в фоне, чтобы
 интерфейс оставался отзывчивым.
 """
 
 from __future__ import annotations
 
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Protocol
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -58,8 +59,15 @@ class DeviceIdClient(Protocol):
 ClientFactory = Callable[[SyncthingConfig], DeviceIdClient]
 
 
-class PeersDialog(QDialog):
-    """Список известных пиров и решения по доверию."""
+def _device_key(device_id: str) -> str:
+    """Приводит device ID к виду без разделителей для сравнения."""
+    return device_id.strip().replace("-", "").replace(" ", "").upper()
+
+
+class PeersPanel(QWidget):
+    """Таблица известных пиров и решения по доверию."""
+
+    changed = Signal()
 
     def __init__(
         self,
@@ -76,16 +84,16 @@ class PeersDialog(QDialog):
         self._syncthing = syncthing or SyncthingConfig()
         self._client_factory = client_factory
         self._runner = TaskRunner(self)
-        self.setWindowTitle(tr("ui.peers.title"))
-        self.setMinimumSize(680, 360)
+        self._connections: dict[str, bool] | None = None
 
-        self.table = QTableWidget(0, 4, self)
+        self.table = QTableWidget(0, 5, self)
         self.table.setHorizontalHeaderLabels(
             [
                 tr("ui.peers.login"),
                 tr("ui.peers.hostname"),
                 tr("ui.peers.status"),
                 tr("ui.peers.device_id"),
+                tr("ui.peers.network"),
             ]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -98,13 +106,11 @@ class PeersDialog(QDialog):
         self.revoke_button = QPushButton(tr("ui.peers.revoke"), self)
         self.invite_button = QPushButton(tr("ui.peers.invite"), self)
         self.add_button = QPushButton(tr("ui.peers.add_by_code"), self)
-        self.close_button = QPushButton(tr("ui.common.close"), self)
         self.trust_button.clicked.connect(lambda: self._change_status("trust"))
         self.reject_button.clicked.connect(lambda: self._change_status("reject"))
         self.revoke_button.clicked.connect(lambda: self._change_status("revoke"))
         self.invite_button.clicked.connect(self._invite)
         self.add_button.clicked.connect(self._add_by_code)
-        self.close_button.clicked.connect(self.accept)
 
         self.status_label = QLabel("", self)
         self.status_label.setWordWrap(True)
@@ -119,17 +125,35 @@ class PeersDialog(QDialog):
         buttons.addStretch(1)
         buttons.addWidget(self.invite_button)
         buttons.addWidget(self.add_button)
-        buttons.addWidget(self.close_button)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(self.table)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.table, 1)
         layout.addWidget(self.status_label)
         layout.addLayout(buttons)
 
         self.refresh()
 
+    def set_syncthing(self, syncthing: SyncthingConfig) -> None:
+        """Обновляет параметры Syncthing для приглашений."""
+        self._syncthing = syncthing
+
+    def set_connections(self, connections: Mapping[str, bool] | None) -> None:
+        """Запоминает состояние сети и обновляет отметки в таблице.
+
+        ``None`` означает, что данных ещё нет; в этом случае колонка «Сеть»
+        показывает прочерк, а не ложное «не в сети».
+        """
+        self._connections = (
+            {_device_key(key): bool(value) for key, value in connections.items()}
+            if connections is not None
+            else None
+        )
+        self.refresh()
+
     def refresh(self) -> None:
         """Перечитывает пиров и заполняет таблицу."""
+        selected = self.selected_login()
         peers = self._store.peers()
         self.table.setRowCount(len(peers))
         for row, peer in enumerate(peers):
@@ -143,9 +167,22 @@ class PeersDialog(QDialog):
                 QTableWidgetItem(tr(_STATUS_KEYS.get(peer.status, "ui.status.unknown"))),
             )
             self.table.setItem(row, 3, QTableWidgetItem(peer.syncthing_device_id or ""))
+            self.table.setItem(row, 4, QTableWidgetItem(self._network_text(peer)))
         self.table.resizeColumnsToContents()
+        matched = False
+        if selected is not None:
+            for row, peer in enumerate(peers):
+                if peer.login == selected:
+                    self.table.selectRow(row)
+                    matched = True
+                    break
+        if not matched:
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
         if not peers:
             self._show_status(tr("ui.peers.empty"))
+        elif self.status_label.text() == tr("ui.peers.empty"):
+            self._show_status("")
 
     def selected_login(self) -> str | None:
         """Логин выбранного пира или ``None``."""
@@ -180,6 +217,15 @@ class PeersDialog(QDialog):
         self.refresh()
         return peer
 
+    def _network_text(self, peer: Peer) -> str:
+        if self._connections is None or not peer.syncthing_device_id:
+            return tr("ui.peers.network_unknown")
+        connected = self._connections.get(_device_key(peer.syncthing_device_id))
+        if connected is None:
+            return tr("ui.peers.network_unknown")
+        key = "ui.peers.network_online" if connected else "ui.peers.network_offline"
+        return tr(key)
+
     def _change_status(self, operation: str) -> None:
         login = self.selected_login()
         if login is None:
@@ -205,6 +251,7 @@ class PeersDialog(QDialog):
         login = peer.login if isinstance(peer, Peer) else ""
         key = _STATUS_OPERATIONS.get(operation, "ui.common.ok")
         self._show_status(tr(key, login=login))
+        self.changed.emit()
 
     def _invite(self) -> None:
         self._set_busy(True)
@@ -247,6 +294,7 @@ class PeersDialog(QDialog):
         self._set_busy(False)
         login = peer.login if isinstance(peer, Peer) else ""
         self._show_status(tr("ui.peers.added", login=login))
+        self.changed.emit()
 
     def _add_failed(self, message: str) -> None:
         self._set_busy(False)
@@ -270,6 +318,65 @@ class PeersDialog(QDialog):
     def _show_status(self, message: str, *, error: bool = False) -> None:
         self.status_label.setText(message)
         self.status_label.setStyleSheet("color: #b00020;" if error else "")
+
+
+class PeersDialog(QDialog):
+    """Отдельное окно с той же панелью пиров."""
+
+    def __init__(
+        self,
+        store: PeerStore,
+        identity: Identity,
+        syncthing: SyncthingConfig | None = None,
+        parent: QWidget | None = None,
+        *,
+        client_factory: ClientFactory = SyncthingClient,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("ui.peers.title"))
+        self.setMinimumSize(680, 360)
+
+        self.panel = PeersPanel(
+            store,
+            identity,
+            syncthing,
+            self,
+            client_factory=client_factory,
+        )
+        # Публичные поля сохраняют прежний интерфейс диалога для внешнего кода.
+        self.table = self.panel.table
+        self.trust_button = self.panel.trust_button
+        self.reject_button = self.panel.reject_button
+        self.revoke_button = self.panel.revoke_button
+        self.invite_button = self.panel.invite_button
+        self.add_button = self.panel.add_button
+        self.status_label = self.panel.status_label
+
+        self.close_button = QPushButton(tr("ui.common.close"), self)
+        self.close_button.clicked.connect(self.accept)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(self.close_button)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.panel, 1)
+        layout.addLayout(buttons)
+
+    def refresh(self) -> None:
+        """Перечитывает пиров и заполняет таблицу."""
+        self.panel.refresh()
+
+    def selected_login(self) -> str | None:
+        """Логин выбранного пира или ``None``."""
+        return self.panel.selected_login()
+
+    def invite_code(self, device_id: str) -> str:
+        """Собирает код приглашения для этого узла."""
+        return self.panel.invite_code(device_id)
+
+    def add_peer_by_code(self, code: str) -> Peer:
+        """Разбирает код и регистрирует пира."""
+        return self.panel.add_peer_by_code(code)
 
 
 class InviteCodeDialog(QDialog):
@@ -345,3 +452,6 @@ class AddPeerDialog(QDialog):
 
     def _update_ok(self) -> None:
         self.ok_button.setEnabled(bool(self.code()))
+
+
+__all__ = ["AddPeerDialog", "InviteCodeDialog", "PeersDialog", "PeersPanel"]

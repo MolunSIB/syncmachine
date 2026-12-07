@@ -1,8 +1,8 @@
 """Выдвижная панель настроек справа.
 
-Панель использует ту же ``SettingsForm``, что и отдельное окно. Ширина
-анимируется, поэтому контент не прыгает при открытии. Сохранение выполняет
-сама панель, а главное окно получает готовую конфигурацию сигналом.
+Панель — единственный путь к настройкам приложения. Ширина анимируется,
+поэтому контент не прыгает при открытии. Сохранение выполняет сама панель,
+а главное окно получает готовую конфигурацию сигналом.
 """
 
 from __future__ import annotations
@@ -40,7 +40,6 @@ class SettingsDrawer(QFrame):
 
     saved = Signal(object)
     closed = Signal()
-    open_window_requested = Signal()
 
     def __init__(
         self,
@@ -78,11 +77,8 @@ class SettingsDrawer(QFrame):
         )
         self.save_button = QPushButton(tr("ui.common.save"), self)
         self.save_button.setObjectName("primary")
-        self.open_window_button = QPushButton(tr("ui.settings.open_window"), self)
         self.save_button.clicked.connect(self.save)
-        self.open_window_button.clicked.connect(self.open_window_requested.emit)
         buttons = QHBoxLayout()
-        buttons.addWidget(self.open_window_button)
         buttons.addStretch(1)
         buttons.addWidget(self.save_button)
 

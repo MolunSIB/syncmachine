@@ -1,17 +1,18 @@
-"""Главное окно: боковая навигация, папки, плагины и журнал.
+"""Главное окно: боковая навигация, папки, пиры, плагины и журнал.
 
 Долгие операции — обновление статусов Syncthing, сохранение и удаление папки,
 проверки и действия плагинов — идут через ``TaskRunner``. Журнал подписан на
 стандартный ``logging`` и получает записи сигналом из рабочих потоков.
-Настройки открываются справа выдвижной панелью; отдельное окно сохранено как
-альтернативный режим.
+Настройки открываются справа выдвижной панелью; это единственный путь к ним.
+Пиры управляются прямо на левой вкладке «Пиры».
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QObject, QPoint, Qt, QTimer, QUrl, Signal
@@ -57,7 +58,6 @@ from core.config import (
     FolderConfig,
     FolderMode,
     SyncthingConfig,
-    load_config,
     save_config,
 )
 from core.conflicts import ConflictFile, ConflictScanReport, scan_conflicts
@@ -66,7 +66,7 @@ from core.folder_service import FolderService, SyncthingApi
 from core.i18n import get_locale, tr
 from core.identity import Identity
 from core.logging_setup import LOG_DATE_FORMAT, LOG_FORMAT
-from core.peer_store import PeerStore
+from core.peer_store import Peer, PeerStatus, PeerStore
 from core.plugin_base import Action, FolderPlugin, PluginContext
 from core.plugin_package import (
     PackageInspection,
@@ -84,15 +84,16 @@ from core.plugin_registry import (
     default_plugins_dir,
 )
 from core.plugin_trust import PublisherTrustStore
-from core.sync_engine import SyncState, SyncthingClient
+from core.sync_engine import FolderStatus, SyncState, SyncthingClient
 from core.versions import FileVersion, VersionScanReport, scan_versions
 from ui.async_task import TaskRunner
 from ui.conflicts_dialog import ConflictDialog
 from ui.folder_dialog import FolderDialog, folder_mode_label, versioning_summary
+from ui.formatting import format_bytes
 from ui.notifications import NotificationStack, confirm
-from ui.peers_dialog import PeersDialog
-from ui.settings_dialog import SettingsDialog
+from ui.peers_dialog import PeersPanel
 from ui.settings_drawer import SettingsDrawer
+from ui.sync_overview import SyncOverview
 from ui.theme import build_stylesheet, resolve_theme, status_color
 from ui.versions_dialog import VersionsDialog
 
@@ -117,6 +118,22 @@ _STATUS_ORDER = {
 
 _SECTIONS = ("folders", "peers", "plugins", "log")
 _SECTION_INDEX = {"folders": 0, "peers": 1, "plugins": 2, "log": 3}
+
+
+def _device_key(device_id: str) -> str:
+    """Приводит device ID к виду без разделителей для сравнения."""
+    return device_id.strip().replace("-", "").replace(" ", "").upper()
+
+
+@dataclass(frozen=True)
+class _StatusSnapshot:
+    """Снимок состояния папок и сети, собранный в рабочем потоке."""
+
+    statuses: dict[str, tuple[str, str, str]]
+    details: dict[str, FolderStatus]
+    connections: dict[str, bool] | None
+    error: str | None
+
 
 _LOG_TAIL_LINES = 200
 _LOG_MAX_LINES = 2000
@@ -233,6 +250,10 @@ class MainWindow(QMainWindow):
         self._checks_available = False
         self._actions_available = False
         self._status_cache: dict[str, tuple[str, str, str]] = {}
+        self._status_details: dict[str, FolderStatus] = {}
+        self._peer_connections: dict[str, bool] | None = None
+        self._last_status_at: str | None = None
+        self._sync_active = False
         self._raw_log_lines: list[str] = []
         self._log_paused = False
         self._palette = resolve_theme(config.theme)
@@ -302,7 +323,6 @@ class MainWindow(QMainWindow):
             config_path=self._config_path,
         )
         self.drawer.saved.connect(self._settings_saved)
-        self.drawer.open_window_requested.connect(self.open_settings)
         outer.addWidget(self.drawer)
 
         self.status_label = QLabel("", self)
@@ -388,8 +408,6 @@ class MainWindow(QMainWindow):
         self.conflicts_button.setToolTip(tr("ui.main.conflicts_tooltip"))
         self.versions_button = QPushButton(tr("ui.main.versions"), page)
         self.versions_button.setToolTip(tr("ui.main.versions_tooltip"))
-        self.peers_button = QPushButton(tr("ui.main.peers"), page)
-        self.settings_button = QPushButton(tr("ui.main.settings"), page)
         self.add_button.clicked.connect(self.add_folder)
         self.edit_button.clicked.connect(self.edit_folder)
         self.remove_button.clicked.connect(self.remove_folder)
@@ -397,8 +415,6 @@ class MainWindow(QMainWindow):
         self.refresh_button.clicked.connect(self.refresh_statuses)
         self.conflicts_button.clicked.connect(lambda: self.open_conflicts())
         self.versions_button.clicked.connect(lambda: self.open_versions())
-        self.peers_button.clicked.connect(self.open_peers)
-        self.settings_button.clicked.connect(self.open_settings)
         for button in (
             self.add_button,
             self.edit_button,
@@ -410,9 +426,11 @@ class MainWindow(QMainWindow):
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
-        buttons.addWidget(self.peers_button)
-        buttons.addWidget(self.settings_button)
         layout.addLayout(buttons)
+
+        self.sync_overview = SyncOverview(page)
+        self.sync_overview.action_requested.connect(self._overview_action)
+        layout.addWidget(self.sync_overview)
 
         filters = QHBoxLayout()
         self.search_edit = QLineEdit(page)
@@ -503,18 +521,35 @@ class MainWindow(QMainWindow):
         page = QWidget(self)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
+
+        header = QHBoxLayout()
         title = QLabel(tr("ui.main.peers"), page)
         title.setObjectName("pageTitle")
+        self.peers_summary_label = QLabel("", page)
+        self.peers_summary_label.setObjectName("chip")
+        self.peers_refresh_button = QPushButton(tr("ui.main.peers_refresh"), page)
+        self.peers_refresh_button.clicked.connect(self.refresh_statuses)
+        header.addWidget(title)
+        header.addSpacing(12)
+        header.addWidget(self.peers_summary_label)
+        header.addStretch(1)
+        header.addWidget(self.peers_refresh_button)
+        layout.addLayout(header)
+
         hint = QLabel(tr("ui.main.peers_hint"), page)
         hint.setObjectName("hint")
         hint.setWordWrap(True)
-        self.peer_view = QListWidget(page)
-        self.open_peers_button = QPushButton(tr("ui.main.open_peers"), page)
-        self.open_peers_button.clicked.connect(self.open_peers)
-        layout.addWidget(title)
         layout.addWidget(hint)
-        layout.addWidget(self.peer_view, 1)
-        layout.addWidget(self.open_peers_button)
+
+        self.peers_panel = PeersPanel(
+            self._peer_store,
+            self._identity,
+            self._config.syncthing,
+            page,
+            client_factory=self._client_factory,
+        )
+        self.peers_panel.changed.connect(self._peers_changed)
+        layout.addWidget(self.peers_panel, 1)
         return page
 
     def _build_plugins_page(self) -> QWidget:
@@ -785,6 +820,7 @@ class MainWindow(QMainWindow):
                 self.table.selectRow(row)
         self._update_stats()
         self._refresh_peers_page()
+        self._update_sync_overview()
         self._refresh_plugins_page()
         self._update_empty_state(
             bool(self._config.folders),
@@ -902,27 +938,183 @@ class MainWindow(QMainWindow):
             self.empty_label.hide()
 
     def _refresh_peers_page(self) -> None:
-        self.peer_view.clear()
+        self.peers_panel.set_connections(self._peer_connections)
+        trusted = self._trusted_peers()
+        if not trusted:
+            text = tr("ui.main.peers_summary_empty")
+        else:
+            online = self._online_peers(trusted)
+            if online is None:
+                text = tr("ui.main.peers_summary_unknown", total=len(trusted))
+            else:
+                text = tr("ui.main.peers_summary", online=online, total=len(trusted))
+        self.peers_summary_label.setText(text)
+
+    def _peers_changed(self) -> None:
+        """Обновляет таблицу папок и служебные метаданные после правки пиров."""
+        self.refresh_folders()
+        self._ensure_syncmeta()
+
+    def _trusted_peers(self) -> list[Peer]:
+        return [peer for peer in self._peer_store.peers() if peer.status is PeerStatus.TRUSTED]
+
+    def _online_peers(self, trusted: Sequence[Peer]) -> int | None:
+        if self._peer_connections is None:
+            return None
+        compact = {_device_key(key): value for key, value in self._peer_connections.items()}
+        return sum(
+            1
+            for peer in trusted
+            if peer.syncthing_device_id
+            and compact.get(_device_key(peer.syncthing_device_id), False)
+        )
+
+    def _update_sync_overview(self) -> None:
+        """Показывает простыми словами, что происходит и что делать дальше."""
+        folders = self._config.folders
         peers = self._peer_store.peers()
-        if not peers:
-            item = QListWidgetItem(tr("ui.main.peers_empty"))
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.peer_view.addItem(item)
-            return
-        for peer in peers:
-            status_key = {
-                "pending": "ui.peer_status.pending",
-                "trusted": "ui.peer_status.trusted",
-                "rejected": "ui.peer_status.rejected",
-            }.get(str(peer.status), "ui.peer_status.pending")
-            self.peer_view.addItem(
-                tr(
-                    "ui.main.peer_line",
-                    hostname=peer.hostname,
-                    login=peer.login,
-                    status=tr(status_key),
-                )
+        trusted = self._trusted_peers()
+
+        if not folders:
+            self.sync_overview.set_summary(
+                tone="warning",
+                title=tr("ui.main.overview_no_folders_title"),
+                detail=tr("ui.main.overview_no_folders_detail"),
+                action="add_folder",
+                action_label=tr("ui.main.overview_action_add_folder"),
             )
+            return
+        if not peers:
+            self.sync_overview.set_summary(
+                tone="warning",
+                title=tr("ui.main.overview_no_peers_title"),
+                detail=tr("ui.main.overview_no_peers_detail"),
+                action="peers",
+                action_label=tr("ui.main.overview_action_peers"),
+            )
+            return
+        if not trusted:
+            self.sync_overview.set_summary(
+                tone="warning",
+                title=tr("ui.main.overview_pending_peers_title"),
+                detail=tr("ui.main.overview_pending_peers_detail"),
+                action="peers",
+                action_label=tr("ui.main.overview_action_peers"),
+            )
+            return
+        if self._connection_state == "offline":
+            self.sync_overview.set_summary(
+                tone="error",
+                title=tr("ui.main.overview_offline_title"),
+                detail=tr("ui.main.overview_offline_detail"),
+                action="refresh",
+                action_label=tr("ui.main.overview_action_refresh"),
+            )
+            return
+
+        errors = 0
+        active = 0
+        need_bytes = 0
+        for folder in folders:
+            status = self._status_details.get(folder.folder_id)
+            if status is None:
+                continue
+            state = status.app_state()
+            if state is SyncState.ERROR:
+                errors += 1
+            if state in (SyncState.SYNCING, SyncState.OUT_OF_SYNC):
+                active += 1
+            need_bytes += max(0, status.need_bytes)
+
+        if errors:
+            self.sync_overview.set_summary(
+                tone="error",
+                title=tr("ui.main.overview_error_title"),
+                detail=tr("ui.main.overview_error_detail", count=errors),
+                action="log",
+                action_label=tr("ui.main.overview_action_log"),
+            )
+            return
+
+        online = self._online_peers(trusted)
+        if online == 0:
+            self.sync_overview.set_summary(
+                tone="warning",
+                title=tr("ui.main.overview_waiting_peers_title"),
+                detail=tr("ui.main.overview_waiting_peers_detail"),
+                action="peers",
+                action_label=tr("ui.main.overview_action_peers"),
+            )
+            return
+
+        if active or need_bytes > 0:
+            size = format_bytes(need_bytes)
+            if online is None:
+                detail = tr(
+                    "ui.main.overview_syncing_detail_no_net",
+                    folders=active,
+                    size=size,
+                )
+            else:
+                detail = tr(
+                    "ui.main.overview_syncing_detail",
+                    folders=active,
+                    size=size,
+                    online=online,
+                    total=len(trusted),
+                )
+            self.sync_overview.set_summary(
+                tone="busy",
+                title=tr("ui.main.overview_syncing_title"),
+                detail=detail,
+                action="refresh",
+                action_label=tr("ui.main.overview_action_refresh"),
+            )
+            return
+
+        if self._connection_state == "unknown" or not self._status_details:
+            self.sync_overview.set_summary(
+                tone="neutral",
+                title=tr("ui.main.overview_checking_title"),
+                detail=tr("ui.main.overview_checking_detail"),
+                action="refresh",
+                action_label=tr("ui.main.overview_action_refresh"),
+            )
+            return
+
+        checked = self._last_status_at or "—"
+        if online is None:
+            detail = tr(
+                "ui.main.overview_synced_detail_no_net",
+                folders=len(folders),
+                time=checked,
+            )
+        else:
+            detail = tr(
+                "ui.main.overview_synced_detail",
+                folders=len(folders),
+                online=online,
+                total=len(trusted),
+                time=checked,
+            )
+        self.sync_overview.set_summary(
+            tone="ok",
+            title=tr("ui.main.overview_synced_title"),
+            detail=detail,
+            action="refresh",
+            action_label=tr("ui.main.overview_action_refresh"),
+        )
+
+    def _overview_action(self, action: str) -> None:
+        """Выполняет действие, предложенное карточкой синхронизации."""
+        if action == "add_folder":
+            self.add_folder()
+        elif action == "peers":
+            self.show_section("peers")
+        elif action == "log":
+            self.show_section("log")
+        elif action == "refresh":
+            self.refresh_statuses()
 
     def _refresh_plugins_page(self) -> None:
         self.plugin_view.clear()
@@ -1908,8 +2100,9 @@ class MainWindow(QMainWindow):
         self,
         client: SyncthingApi,
         folders: tuple[FolderConfig, ...],
-    ) -> tuple[dict[str, tuple[str, str, str]], str | None]:
+    ) -> _StatusSnapshot:
         statuses: dict[str, tuple[str, str, str]] = {}
+        details: dict[str, FolderStatus] = {}
         first_error: str | None = None
         for folder in folders:
             try:
@@ -1940,23 +2133,29 @@ class MainWindow(QMainWindow):
                 )
                 tooltip = f"{tooltip}\n{extra}"
             statuses[folder.folder_id] = (text, tooltip, str(state))
-        return statuses, first_error
+            details[folder.folder_id] = status
+
+        connections: dict[str, bool] | None = None
+        try:
+            connections = client.connections()
+        except SyncEngineError as exc:
+            if first_error is None:
+                first_error = str(exc)
+        return _StatusSnapshot(statuses, details, connections, first_error)
 
     def _statuses_ready(self, result: object, generation: int) -> None:
         if generation != self._status_generation:
             return
         self._status_task = False
-        if not isinstance(result, tuple) or len(result) != 2:
+        if not isinstance(result, _StatusSnapshot):
             return
-        statuses, error = result
-        if isinstance(statuses, dict):
-            for folder_id, entry in statuses.items():
-                if isinstance(folder_id, str) and isinstance(entry, tuple) and len(entry) == 3:
-                    self._status_cache[folder_id] = (
-                        str(entry[0]),
-                        str(entry[1]),
-                        str(entry[2]),
-                    )
+        was_syncing = self._sync_active
+        self._status_cache = dict(result.statuses)
+        self._status_details = dict(result.details)
+        self._peer_connections = result.connections
+        self._last_status_at = datetime.now().strftime("%H:%M:%S")
+        self._sync_active = self._any_syncing()
+        error = result.error
         if isinstance(error, str) and error:
             self._set_connection("offline")
             if error != self._last_status_error:
@@ -1967,16 +2166,40 @@ class MainWindow(QMainWindow):
             self._last_status_error = None
             self._set_connection("online")
         self.refresh_folders(preserve_details=True)
+        if not error:
+            self._notify_sync_transition(was_syncing)
 
     def _statuses_failed(self, message: str, generation: int) -> None:
         if generation != self._status_generation:
             return
         self._status_task = False
+        self._peer_connections = None
+        self._sync_active = False
         self._set_connection("offline")
         if message != self._last_status_error:
             self._last_status_error = message
             self._notify_error(message)
         self._show_status(message, error=True)
+        self._update_sync_overview()
+
+    def _any_syncing(self) -> bool:
+        """Идёт ли сейчас передача хотя бы в одной папке."""
+        return any(entry[2] == str(SyncState.SYNCING) for entry in self._status_cache.values())
+
+    def _notify_sync_transition(self, was_syncing: bool) -> None:
+        """Сообщает о старте и завершении обмена, если это включено."""
+        if not self._config.sync_notifications or was_syncing == self._sync_active:
+            return
+        if self._sync_active:
+            self.notifications.show_notification(
+                tr("ui.notifications.sync_started"),
+                tr("ui.notifications.sync_started_detail"),
+            )
+        else:
+            self.notifications.show_notification(
+                tr("ui.notifications.sync_done"),
+                tr("ui.notifications.sync_done_detail"),
+            )
 
     def _set_connection(self, state: str) -> None:
         self._connection_state = state
@@ -1993,34 +2216,9 @@ class MainWindow(QMainWindow):
         self.connection_label.setObjectName(name)
         self.connection_label.style().unpolish(self.connection_label)
         self.connection_label.style().polish(self.connection_label)
+        self._update_sync_overview()
 
     # --- прочие окна -----------------------------------------------------------
-
-    def open_peers(self) -> None:
-        """Открывает диалог пиров и обновляет список после закрытия."""
-        dialog = PeersDialog(self._peer_store, self._identity, self._config.syncthing, self)
-        dialog.exec()
-        self.refresh_folders()
-        self._ensure_syncmeta()
-
-    def open_settings(self) -> None:
-        """Открывает настройки в отдельном окне и перечитывает конфигурацию."""
-        dialog = SettingsDialog(
-            self._config,
-            self._plugin_list,
-            self._identity,
-            self,
-            client_factory=self._client_factory,
-            config_path=self._config_path,
-        )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        try:
-            config = load_config(self._config_path)
-        except SyncMachineError as exc:
-            self._task_failed(str(exc))
-            return
-        self._apply_config(config)
 
     def _settings_saved(self, result: object) -> None:
         if isinstance(result, AppConfig):
@@ -2034,6 +2232,7 @@ class MainWindow(QMainWindow):
         )
         self._client = self._client_factory(config.syncthing)
         self._service = self._make_service()
+        self.peers_panel.set_syncthing(config.syncthing)
         self._palette = resolve_theme(config.theme)
         self._apply_theme()
         if locale_changed:
@@ -2068,6 +2267,10 @@ class MainWindow(QMainWindow):
         self.status_label.deleteLater()
 
         self._status_cache.clear()
+        self._status_details.clear()
+        self._peer_connections = None
+        self._last_status_at = None
+        self._sync_active = False
         self._status_generation += 1
         self._status_task = False
 
@@ -2253,9 +2456,6 @@ class MainWindow(QMainWindow):
         has_selection = self.selected_folder_id() is not None
         self.add_button.setEnabled(enabled)
         self.refresh_button.setEnabled(enabled)
-        self.peers_button.setEnabled(enabled)
-        self.settings_button.setEnabled(enabled)
-        self.open_peers_button.setEnabled(enabled)
         self.edit_button.setEnabled(enabled and has_selection)
         self.remove_button.setEnabled(enabled and has_selection)
         self.scan_button.setEnabled(enabled and has_selection)

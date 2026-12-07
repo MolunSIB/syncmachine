@@ -14,7 +14,7 @@ from core.errors import InviteError, SyncEngineError
 from core.identity import Identity, generate_identity
 from core.invite import Invite, decode_invite, encode_invite
 from core.peer_store import Peer, PeerStatus, PeerStore
-from ui.peers_dialog import InviteCodeDialog, PeersDialog
+from ui.peers_dialog import InviteCodeDialog, PeersDialog, PeersPanel
 
 DEVICE_A = "A" * 56
 DEVICE_B = "B" * 56
@@ -88,6 +88,28 @@ def test_table_lists_peers(qtbot: QtBot, tmp_path: Path) -> None:
     assert dialog.table.item(row, 2).text() == "Доверенный"
     assert dialog.table.item(row, 3).text() == DEVICE_A
     assert find_row(dialog, pending.login) >= 0
+
+
+def test_network_column_marks_connections(qtbot: QtBot, tmp_path: Path) -> None:
+    """Колонка «Сеть» показывает подключение и прочерк без данных."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    trusted, _ = add_peer(store, "PC-A", DEVICE_A, trusted=True)
+    panel = PeersPanel(store, generate_identity())
+    qtbot.addWidget(panel)
+
+    panel.set_connections({DEVICE_A: True})
+    row = next(
+        index
+        for index in range(panel.table.rowCount())
+        if panel.table.item(index, 0).text() == trusted.login
+    )
+    assert panel.table.item(row, 4).text() == "в сети"
+
+    panel.set_connections({DEVICE_A: False})
+    assert panel.table.item(row, 4).text() == "не в сети"
+
+    panel.set_connections(None)
+    assert panel.table.item(row, 4).text() == "—"
 
 
 def test_empty_store_placeholder(qtbot: QtBot, tmp_path: Path) -> None:

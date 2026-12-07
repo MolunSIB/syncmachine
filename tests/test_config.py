@@ -177,6 +177,38 @@ def test_version_two_is_migrated(tmp_path: Path) -> None:
     assert config.folders[0].versioning == VersioningConfig()
 
 
+def test_version_three_is_migrated(tmp_path: Path) -> None:
+    """Конфиг версии 3 получает включённые уведомления синхронизации."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"version": 3, "folders": []}),
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+    assert config.version == CONFIG_VERSION
+    assert config.sync_notifications is True
+
+
+def test_sync_notifications_roundtrip(tmp_path: Path) -> None:
+    """Настройка уведомлений сохраняется и читается."""
+    config = AppConfig(sync_notifications=False)
+
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+    assert loaded.sync_notifications is False
+
+
+def test_sync_notifications_type_checked(tmp_path: Path) -> None:
+    """Нелогическое значение настройки отвергается."""
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"version": CONFIG_VERSION, "folders": [], "sync_notifications": "yes"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="sync_notifications"):
+        load_config(path)
+
+
 def test_folder_mode_defaults_to_sendreceive(tmp_path: Path) -> None:
     """Новая папка по умолчанию двусторонняя."""
     assert make_folder(tmp_path).mode is FolderMode.SEND_RECEIVE

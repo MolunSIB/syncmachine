@@ -58,6 +58,9 @@ class SyncthingApi(Protocol):
     def folder_status(self, folder_id: str) -> FolderStatus:
         """Возвращает состояние синхронизации папки."""
 
+    def connections(self) -> dict[str, bool]:
+        """Возвращает, подключён ли каждый известный пир."""
+
     def scan_folder(self, folder_id: str) -> None:
         """Просит Syncthing пересканировать папку."""
 

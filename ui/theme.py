@@ -188,6 +188,18 @@ QLabel#chipAccent {
 QLabel#syncOnline { color: $success; font-weight: 600; }
 QLabel#syncOffline { color: $danger; font-weight: 600; }
 QLabel#syncUnknown { color: $muted; }
+QFrame#syncOverview {
+    background: $surface_alt;
+    border: 1px solid $border;
+    border-left: 4px solid $border;
+    border-radius: 10px;
+}
+QFrame#syncOverview[tone="ok"] { border-left-color: $success; }
+QFrame#syncOverview[tone="busy"] { border-left-color: $accent; }
+QFrame#syncOverview[tone="warning"] { border-left-color: $warning; }
+QFrame#syncOverview[tone="error"] { border-left-color: $danger; }
+QLabel#syncOverviewTitle { font-size: 14px; font-weight: 700; }
+QLabel#syncOverviewDetail { color: $muted; }
 QPushButton {
     background: $surface_alt;
     border: 1px solid $border;

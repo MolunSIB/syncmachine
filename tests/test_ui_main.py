@@ -20,11 +20,10 @@ from core.config import (
     FolderMode,
     SyncthingConfig,
     load_config,
-    save_config,
 )
 from core.i18n import get_locale
 from core.identity import Identity, generate_identity
-from core.peer_store import Peer, PeerStore
+from core.peer_store import Peer, PeerStatus, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
 from core.plugin_registry import PluginFailure, PluginRegistry
 from core.plugin_trust import PublisherTrustStore
@@ -50,6 +49,7 @@ class FakeSyncthing:
         self.overridden: list[str] = []
         self.reverted: list[str] = []
         self.statuses: dict[str, FolderStatus] = {}
+        self.connections_data: dict[str, bool] = {}
         self.error: str | None = None
 
     def my_device_id(self) -> str:
@@ -82,6 +82,13 @@ class FakeSyncthing:
 
             raise SyncEngineError(self.error)
         return self.statuses.get(folder_id, FolderStatus(folder_id, "idle", 0, 0))
+
+    def connections(self) -> dict[str, bool]:
+        if self.error is not None:
+            from core.errors import SyncEngineError
+
+            raise SyncEngineError(self.error)
+        return dict(self.connections_data)
 
     def scan_folder(self, folder_id: str) -> None:
         self.scanned.append(folder_id)
@@ -183,18 +190,19 @@ def make_env(
     plugin: DemoPlugin | None = None,
     folder: FolderConfig | None = None,
     client: FakeSyncthing | None = None,
+    config: AppConfig | None = None,
 ) -> Env:
     store = PeerStore(tmp_path / "peer_store.json")
     trusted = make_peer(store, "PC-A", DEVICE_A)
     pending = make_peer(store, "PC-B", DEVICE_B, trusted=False)
-    config = AppConfig()
+    app_config = config or AppConfig()
     if folder is not None:
-        config.upsert_folder(folder)
+        app_config.upsert_folder(folder)
     demo = plugin or DemoPlugin()
     fake = client or FakeSyncthing()
     identity = generate_identity()
     window = MainWindow(
-        config,
+        app_config,
         store,
         [demo],
         identity,
@@ -203,7 +211,7 @@ def make_env(
         refresh_interval_ms=0,
     )
     qtbot.addWidget(window)
-    return Env(window, config, store, demo, fake, trusted, pending, identity)
+    return Env(window, app_config, store, demo, fake, trusted, pending, identity)
 
 
 class FakeFolderDialog:
@@ -650,37 +658,140 @@ def test_open_missing_log(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
     assert "Не удалось открыть журнал" in env.window.status_label.text()
 
 
-def test_peers_dialog_ensures_syncmeta(
+def test_peers_page_manages_trust(
     qtbot: QtBot,
     tmp_path: Path,
     app_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """После закрытия диалога пиров служебная папка подключается."""
+    """Доверие пиру выдаётся прямо на странице «Пиры»."""
+    env = make_env(qtbot, tmp_path)
+    env.window.show_section("peers")
+    panel = env.window.peers_panel
+
+    logins = [panel.table.item(row, 0).text() for row in range(panel.table.rowCount())]
+    row = logins.index(env.pending.login)
+    panel.table.selectRow(row)
+
+    panel.trust_button.click()
+
+    qtbot.waitUntil(
+        lambda: any(
+            peer.login == env.pending.login and peer.status is PeerStatus.TRUSTED
+            for peer in env.store.peers()
+        ),
+        timeout=5000,
+    )
+    qtbot.waitUntil(lambda: "_syncmeta" in env.client.folders, timeout=5000)
+    assert DEVICE_A in env.client.folders["_syncmeta"][3]
+    assert DEVICE_B in env.client.folders["_syncmeta"][3]
+
+
+def test_peers_page_shows_network_state(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Страница «Пиры» отмечает, кто из доверенных пиров в сети."""
+    fake = FakeSyncthing()
+    fake.connections_data = {DEVICE_A: True}
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path), client=fake)
+
+    qtbot.waitUntil(
+        lambda: env.window.peers_panel.table.rowCount() == 2,
+        timeout=5000,
+    )
+    panel = env.window.peers_panel
+    logins = [panel.table.item(row, 0).text() for row in range(panel.table.rowCount())]
+    row = logins.index(env.trusted.login)
+
+    qtbot.waitUntil(
+        lambda: panel.table.item(row, 4).text() == "в сети",
+        timeout=5000,
+    )
+    assert panel.table.item(row, 4).text() == "в сети"
+
+
+def test_sync_overview_guides_without_folders(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Без папок сводка предлагает добавить первую."""
     env = make_env(qtbot, tmp_path)
 
-    class FakePeersDialog:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            pass
-
-        def exec(self) -> QDialog.DialogCode:
-            return QDialog.DialogCode.Rejected
-
-    monkeypatch.setattr("ui.main_window.PeersDialog", FakePeersDialog)
-
-    env.window.peers_button.click()
-
-    qtbot.waitUntil(lambda: "_syncmeta" in env.client.folders, timeout=5000)
-    assert env.client.folders["_syncmeta"][3] == (DEVICE_A,)
+    assert env.window.sync_overview.title_label.text() == "Пока нет папок"
+    assert env.window.sync_overview.action_button.text() == "Добавить папку"
 
 
-def test_settings_accept_reloads_client(
+def test_sync_overview_reports_transfer(
     qtbot: QtBot,
     tmp_path: Path,
     app_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """После сохранения настроек клиент Syncthing создаётся заново."""
+    """Во время обмена сводка показывает остаток и число пиров."""
+    fake = FakeSyncthing()
+    fake.statuses[FOLDER_ID] = FolderStatus(FOLDER_ID, "syncing", 2048, 4096)
+    fake.connections_data = {DEVICE_A: True}
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path), client=fake)
+
+    qtbot.waitUntil(
+        lambda: "Синхронизация идёт" in env.window.sync_overview.title_label.text(),
+        timeout=5000,
+    )
+    detail = env.window.sync_overview.detail_label.text()
+    assert "2.0 КБ" in detail
+    assert "1 из 1" in detail
+
+
+def test_sync_notifications_follow_transitions(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Начало и завершение обмена показываются уведомлениями."""
+    fake = FakeSyncthing()
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path), client=fake)
+    qtbot.waitUntil(lambda: env.window._last_status_at is not None, timeout=5000)
+    assert env.window.notifications.count() == 0
+
+    fake.statuses[FOLDER_ID] = FolderStatus(FOLDER_ID, "syncing", 100, 200)
+    env.window.refresh_statuses()
+    qtbot.waitUntil(lambda: env.window.notifications.count() >= 1, timeout=5000)
+
+    fake.statuses[FOLDER_ID] = FolderStatus(FOLDER_ID, "idle", 0, 200)
+    env.window.refresh_statuses()
+    qtbot.waitUntil(lambda: env.window.notifications.count() >= 2, timeout=5000)
+
+
+def test_sync_notifications_can_be_disabled(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Настройка отключает уведомления о ходе обмена."""
+    fake = FakeSyncthing()
+    env = make_env(
+        qtbot,
+        tmp_path,
+        folder=make_folder(tmp_path),
+        client=fake,
+        config=AppConfig(sync_notifications=False),
+    )
+    qtbot.waitUntil(lambda: env.window._last_status_at is not None, timeout=5000)
+
+    fake.statuses[FOLDER_ID] = FolderStatus(FOLDER_ID, "syncing", 100, 200)
+    env.window.refresh_statuses()
+    qtbot.waitUntil(lambda: env.window._sync_active, timeout=5000)
+
+    assert env.window.notifications.count() == 0
+
+
+def test_drawer_save_reloads_client(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Сохранение в правой панели пересоздаёт клиент Syncthing."""
     store = PeerStore(tmp_path / "peer_store.json")
     config = AppConfig()
     created: list[SyncthingConfig] = []
@@ -700,21 +811,11 @@ def test_settings_accept_reloads_client(
         refresh_interval_ms=0,
     )
     qtbot.addWidget(window)
-    save_config(
-        AppConfig(syncthing=SyncthingConfig(url="http://127.0.0.1:9999")),
-        tmp_path / "config.json",
-    )
+    window.open_settings_drawer()
+    window.drawer.form.url_edit.setText("http://127.0.0.1:9999")
 
-    class FakeSettingsDialog:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            pass
-
-        def exec(self) -> QDialog.DialogCode:
-            return QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr("ui.main_window.SettingsDialog", FakeSettingsDialog)
-
-    window.settings_button.click()
+    with qtbot.waitSignal(window.drawer.saved, timeout=2000):
+        window.drawer.save()
 
     assert created[-1].url == "http://127.0.0.1:9999"
 

@@ -289,13 +289,13 @@ def test_drawer_opens_and_closes(qtbot: QtBot) -> None:
     qtbot.waitUntil(lambda: drawer.isHidden(), timeout=2000)
 
 
-def test_drawer_requests_separate_window(qtbot: QtBot) -> None:
-    """Кнопка «отдельным окном» отправляет сигнал."""
-    drawer = SettingsDrawer(
-        AppConfig(),
-        client_factory=lambda _config: FakeClient(),
-    )
-    qtbot.addWidget(drawer)
+def test_form_collects_sync_notifications(qtbot: QtBot) -> None:
+    """Форма показывает и сохраняет уведомления о синхронизации."""
+    form = make_form(AppConfig(sync_notifications=False))
+    qtbot.addWidget(form)
 
-    with qtbot.waitSignal(drawer.open_window_requested, timeout=2000):
-        drawer.open_window_button.click()
+    assert not form.sync_notifications_check.isChecked()
+
+    form.sync_notifications_check.setChecked(True)
+
+    assert form.collect_config().sync_notifications is True

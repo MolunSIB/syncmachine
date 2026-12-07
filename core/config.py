@@ -23,10 +23,11 @@ from core.i18n import tr
 from core.identity import is_valid_login
 from core.jsonio import read_json, write_json_atomic
 
-CONFIG_VERSION = 3
-# Версия 1 не знала о режимах папок, версия 2 — о версионировании:
-# при чтении они мигрируют в текущую.
-SUPPORTED_CONFIG_VERSIONS = (1, 2, CONFIG_VERSION)
+CONFIG_VERSION = 4
+# Версия 1 не знала о режимах папок, версия 2 — о версионировании,
+# версия 3 — об уведомлениях синхронизации: при чтении они мигрируют
+# в текущую.
+SUPPORTED_CONFIG_VERSIONS = (1, 2, 3, CONFIG_VERSION)
 DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
 DEFAULT_TIMEOUT = 10.0
 
@@ -306,6 +307,7 @@ class AppConfig:
     window_geometry: str | None = None
     last_section: str = DEFAULT_SECTION
     allow_unsigned_plugins: bool = False
+    sync_notifications: bool = True
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     folders: list[FolderConfig] = field(default_factory=list)
     version: int = CONFIG_VERSION
@@ -345,6 +347,8 @@ class AppConfig:
             raise ConfigError(tr("error.config.section_invalid", section=self.last_section))
         if not isinstance(self.allow_unsigned_plugins, bool):
             raise ConfigError(tr("error.config.unsigned_not_bool"))
+        if not isinstance(self.sync_notifications, bool):
+            raise ConfigError(tr("error.config.sync_notifications_not_bool"))
         _validate_plugin_settings(
             self.plugin_settings,
             tr("context.global_settings"),
@@ -394,6 +398,7 @@ class AppConfig:
             "window_geometry": self.window_geometry,
             "last_section": self.last_section,
             "allow_unsigned_plugins": self.allow_unsigned_plugins,
+            "sync_notifications": self.sync_notifications,
             "plugin_settings": self.plugin_settings,
             "folders": [folder.to_dict() for folder in self.folders],
         }
@@ -447,6 +452,10 @@ class AppConfig:
         if not isinstance(allow_unsigned_plugins, bool):
             raise ConfigError(tr("error.config.unsigned_not_bool"))
 
+        sync_notifications = data.get("sync_notifications", True)
+        if not isinstance(sync_notifications, bool):
+            raise ConfigError(tr("error.config.sync_notifications_not_bool"))
+
         raw_folders = data.get("folders", [])
         if not isinstance(raw_folders, list):
             raise ConfigError(tr("error.config.folders_not_list"))
@@ -461,6 +470,7 @@ class AppConfig:
             window_geometry=window_geometry,
             last_section=last_section,
             allow_unsigned_plugins=allow_unsigned_plugins,
+            sync_notifications=sync_notifications,
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             folders=[FolderConfig.from_dict(item) for item in raw_folders],
             # После миграции файл всегда сохраняется в актуальной версии.
