@@ -133,7 +133,9 @@ def test_trust_selected_peer(qtbot: QtBot, tmp_path: Path) -> None:
 
     qtbot.waitUntil(
         lambda: (
-            store.get(peer.login) is not None and store.get(peer.login).status is PeerStatus.TRUSTED
+            store.get(peer.login) is not None
+            and store.get(peer.login).status is PeerStatus.TRUSTED
+            and dialog.trust_button.isEnabled()
         ),
         timeout=5000,
     )
@@ -154,6 +156,7 @@ def test_reject_and_revoke(qtbot: QtBot, tmp_path: Path) -> None:
         lambda: (
             store.get(peer.login) is not None
             and store.get(peer.login).status is PeerStatus.REJECTED
+            and dialog.revoke_button.isEnabled()
         ),
         timeout=5000,
     )
@@ -161,7 +164,9 @@ def test_reject_and_revoke(qtbot: QtBot, tmp_path: Path) -> None:
     dialog.revoke_button.click()
     qtbot.waitUntil(
         lambda: (
-            store.get(peer.login) is not None and store.get(peer.login).status is PeerStatus.PENDING
+            store.get(peer.login) is not None
+            and store.get(peer.login).status is PeerStatus.PENDING
+            and dialog.revoke_button.isEnabled()
         ),
         timeout=5000,
     )
