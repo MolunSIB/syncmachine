@@ -18,6 +18,7 @@ extensions. Minecraft is the first plugin, not part of the core.
 
 ## Contents
 
+- [Getting started](#getting-started)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Layout](#layout)
@@ -29,6 +30,84 @@ extensions. Minecraft is the first plugin, not part of the core.
 - [Architecture decisions](#architecture-decisions)
 - [Windows build](#windows-build)
 - [Linux build](#linux-build)
+
+## Getting started
+
+The usual first-run flow, from installation to the first file exchange.
+The screenshots use demo data.
+
+### 1. Launch the app
+
+Download `SyncMachine-<version>-win-x64.exe` from Releases and run it. The
+first-run wizard asks you to choose:
+
+1. the application data directory;
+2. the plugins directory;
+3. how Syncthing is installed — a bundled copy, an existing `syncthing.exe`,
+   or a download from GitHub.
+
+After the wizard the app starts Syncthing and connects to it by itself. If
+Syncthing is not installed yet, choose the bundled copy or the download — you
+do not need to look for files manually.
+
+### 2. Install a plugin if needed
+
+Plugins are not included in the exe. For Minecraft, download
+`SyncMachine-Minecraft-plugin-1.0.0.zip` from the same release and install it
+on the Plugins page with “Install from ZIP…”. After the package is checked,
+activate the plugin. Skip this step if you do not need plugins.
+
+### 3. Add a folder
+
+Open “Folders” and click “Add folder”. Specify:
+
+- the name and local path;
+- the peers to synchronize it with;
+- plugins and their settings if the folder belongs to a game;
+- the mode: “two-way”, “send only” or “receive only”.
+
+The sync summary appears right away: it explains the current state in plain
+language, shows how much data remains and how many peers are online. The
+button on the right suggests the next step.
+
+![Folders page with the sync summary](docs/screenshots/folders.png)
+
+### 4. Connect a second computer
+
+On the Peers page click “Invite” and pass the generated code to the other
+computer. There, open Peers → “Add by code”, paste the code and confirm trust.
+The peer then appears in the table, and the “Network” column shows whether it
+is connected.
+
+![Peers page with trust management](docs/screenshots/peers.png)
+
+If the other computer sends a request first, it appears with the status
+“Waiting for a decision”. Click “Trust” or “Reject”.
+
+### 5. Watch the exchange
+
+You do not have to refresh manually: the app polls Syncthing by itself. The
+summary on the Folders page shows one of these states:
+
+- “Checking the state” — the first data request is in progress;
+- “Synchronization in progress” — files are being transferred, the remaining
+  size is shown;
+- “Everything is synchronized” — there are no changes;
+- “Waiting for the network” — no trusted peer is connected;
+- “There are synchronization errors” — see the log for details;
+- “Syncthing is unavailable” — make sure Syncthing is running.
+
+Notifications about the start and finish of an exchange can be disabled in
+settings.
+
+### 6. Settings in one place
+
+All settings open from the “Settings” button on the left and appear in the
+right drawer. There you can change the language, theme, `_syncmeta` directory,
+Syncthing parameters, plugins and notifications. There is no separate settings
+window anymore.
+
+![Settings drawer](docs/screenshots/settings.png)
 
 ## Requirements
 
