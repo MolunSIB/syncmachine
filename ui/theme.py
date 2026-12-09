@@ -317,7 +317,20 @@ QFrame#notificationBanner {
     border-left: 4px solid $accent;
     border-radius: 8px;
 }
+QFrame#notificationBanner[severity="error"] { border-left: 4px solid $danger; }
+QFrame#notificationBanner[severity="warning"] { border-left: 4px solid $warning; }
+QFrame#notificationBanner[severity="success"] { border-left: 4px solid $success; }
 QLabel#notificationTitle { font-weight: 700; }
+QLabel#notificationMessage { color: $muted; }
+QPushButton#toastIcon {
+    background: transparent;
+    border: none;
+    color: $muted;
+    padding: 0 4px;
+    min-width: 18px;
+}
+QPushButton#toastIcon:hover { color: $text; }
+QPushButton#toastAction { padding: 4px 10px; }
 QStatusBar {
     background: $surface;
     border-top: 1px solid $border;

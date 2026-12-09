@@ -231,3 +231,49 @@ def test_trust_writes_audit_log(tmp_path: Path) -> None:
     assert any(
         event["event"] == "peer_trust_changed" and event["status"] == "trusted" for event in events
     )
+
+
+def test_nickname_overrides_display_name(store: PeerStore) -> None:
+    """Никнейм используется в интерфейсе вместо имени компьютера."""
+    identity = generate_identity()
+    store.register(identity.login, identity.public_key, "PC-1")
+
+    peer = store.set_nickname(identity.login, "  Друг  ")
+
+    assert peer.nickname == "Друг"
+    assert peer.display_name == "Друг"
+    assert store.get(identity.login).display_name == "Друг"
+
+
+def test_empty_nickname_clears_override(store: PeerStore) -> None:
+    """Пустой никнейм возвращает имя компьютера."""
+    identity = generate_identity()
+    store.register(identity.login, identity.public_key, "PC-1")
+    store.set_nickname(identity.login, "Друг")
+
+    peer = store.set_nickname(identity.login, "   ")
+
+    assert peer.nickname is None
+    assert peer.display_name == "PC-1"
+
+
+def test_nickname_survives_reload(tmp_path: Path) -> None:
+    """Никнейм сохраняется в peer_store.json."""
+    path = tmp_path / "peer_store.json"
+    store = PeerStore(path)
+    identity = generate_identity()
+    store.register(identity.login, identity.public_key, "PC-1")
+    store.set_nickname(identity.login, "Друг")
+
+    reloaded = PeerStore(path)
+
+    assert reloaded.get(identity.login).nickname == "Друг"
+
+
+def test_too_long_nickname_rejected(store: PeerStore) -> None:
+    """Слишком длинный никнейм не принимается."""
+    identity = generate_identity()
+    store.register(identity.login, identity.public_key, "PC-1")
+
+    with pytest.raises(TrustError, match="длиннее"):
+        store.set_nickname(identity.login, "x" * 100)

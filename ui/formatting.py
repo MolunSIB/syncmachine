@@ -26,3 +26,8 @@ def format_bytes(size: int) -> str:
             digits = 1 if value < 100 else 0
             return f"{value:.{digits}f} {tr(key)}"
     return tr("ui.units.bytes_line", size=size)
+
+
+def format_rate(size: float) -> str:
+    """Возвращает скорость в удобных единицах, например «1,2 МБ/с»."""
+    return tr("ui.units.rate", value=format_bytes(int(max(0.0, size))))

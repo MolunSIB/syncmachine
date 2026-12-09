@@ -248,6 +248,102 @@ class FolderStatus:
         return self.receive_only_changed_files > 0 or self.need_files > 0 or self.need_deletes > 0
 
 
+@dataclass(frozen=True)
+class PendingDevice:
+    """Устройство, которое пыталось подключиться, но ещё не добавлено."""
+
+    device_id: str
+    name: str
+    address: str
+    seen_at: str
+
+    @property
+    def display_name(self) -> str:
+        """Имя для интерфейса: имя устройства или короткий device ID."""
+        return self.name.strip() or self.device_id
+
+
+@dataclass(frozen=True)
+class FolderOffer:
+    """Одно предложение папки от удалённого устройства."""
+
+    device_id: str
+    label: str
+    seen_at: str
+    receive_encrypted: bool = False
+    remote_encrypted: bool = False
+
+
+@dataclass(frozen=True)
+class PendingFolder:
+    """Папка, которую удалённые устройства предлагают расшарить."""
+
+    folder_id: str
+    label: str
+    offers: tuple[FolderOffer, ...]
+
+    @property
+    def offerer_ids(self) -> tuple[str, ...]:
+        """Device ID всех устройств, предложивших папку."""
+        return tuple(dict.fromkeys(offer.device_id for offer in self.offers))
+
+
+@dataclass(frozen=True)
+class DeviceConnection:
+    """Состояние подключения одного устройства."""
+
+    device_id: str
+    connected: bool
+    paused: bool
+    address: str
+    client_version: str
+    in_bytes_total: int
+    out_bytes_total: int
+
+
+@dataclass(frozen=True)
+class ConnectionStats:
+    """Сводка подключений и суммарных счётчиков трафика."""
+
+    devices: dict[str, DeviceConnection]
+    total_in_bytes: int
+    total_out_bytes: int
+
+
+@dataclass(frozen=True)
+class NeedFile:
+    """Файл, который Syncthing ждёт или уже передаёт."""
+
+    folder_id: str
+    name: str
+    size: int
+    state: str
+
+    @property
+    def is_progress(self) -> bool:
+        """Файл передаётся прямо сейчас."""
+        return self.state == "progress"
+
+
+@dataclass(frozen=True)
+class FolderNeed:
+    """Текущая очередь файлов папки из ``/rest/db/need``."""
+
+    folder_id: str
+    progress: tuple[NeedFile, ...]
+    queued: tuple[NeedFile, ...]
+
+    @property
+    def files(self) -> tuple[NeedFile, ...]:
+        """Сначала передаваемые файлы, затем ожидающие."""
+        return self.progress + self.queued
+
+    @property
+    def queued_bytes(self) -> int:
+        """Суммарный размер файлов в очереди."""
+        return sum(item.size for item in self.files)
+
+
 class SyncthingClient:
     """Минимальная обёртка над нужными эндпоинтами Syncthing."""
 
@@ -320,6 +416,7 @@ class SyncthingClient:
         folder_type: FolderType,
         device_ids: tuple[str, ...],
         versioning: SyncthingVersioning | None = None,
+        paused: bool = False,
     ) -> SyncthingFolder:
         """Создаёт папку с локальным устройством, пирами и версионированием."""
         devices = tuple(
@@ -333,9 +430,19 @@ class SyncthingClient:
             path=path,
             type=folder_type,
             devices=devices,
+            paused=paused,
             versioning=versioning if versioning is not None else SyncthingVersioning(),
         )
         return self.upsert_folder(folder)
+
+    def set_folder_paused(self, folder_id: str, paused: bool) -> None:
+        """Ставит папку на паузу или снова включает обмен."""
+        _validate_folder_id(folder_id)
+        self._request(
+            "PATCH",
+            f"/rest/config/folders/{quote(folder_id, safe='')}",
+            json_body={"paused": bool(paused)},
+        )
 
     def remove_folder(self, folder_id: str) -> None:
         """Удаляет папку из Syncthing; отсутствие папки не считается ошибкой."""
@@ -409,23 +516,168 @@ class SyncthingClient:
             receive_only_changed_bytes=_as_int(data.get("receiveOnlyChangedBytes")),
         )
 
-    def connections(self) -> dict[str, bool]:
-        """Подключён ли каждый известный Syncthing пир."""
+    def connection_stats(self) -> ConnectionStats:
+        """Подробное состояние подключений и суммарные счётчики трафика."""
         data = self._request("GET", "/rest/system/connections")
         if not isinstance(data, Mapping):
             raise SyncEngineError(tr("error.sync.connections_invalid"))
         raw = data.get("connections", {})
-        if not isinstance(raw, Mapping):
-            return {}
-        result: dict[str, bool] = {}
-        for device_id, info in raw.items():
-            if isinstance(device_id, str) and isinstance(info, Mapping):
-                result[normalize_device_id(device_id)] = bool(info.get("connected"))
-        return result
+        devices: dict[str, DeviceConnection] = {}
+        if isinstance(raw, Mapping):
+            for device_id, info in raw.items():
+                if not isinstance(device_id, str) or not isinstance(info, Mapping):
+                    continue
+                devices[normalize_device_id(device_id)] = DeviceConnection(
+                    device_id=normalize_device_id(device_id),
+                    connected=bool(info.get("connected")),
+                    paused=bool(info.get("paused")),
+                    address=str(info.get("address", "")),
+                    client_version=str(info.get("clientVersion", "")),
+                    in_bytes_total=_as_int(info.get("inBytesTotal")),
+                    out_bytes_total=_as_int(info.get("outBytesTotal")),
+                )
+        total = data.get("total", {})
+        total_in = 0
+        total_out = 0
+        if isinstance(total, Mapping):
+            total_in = _as_int(total.get("inBytesTotal"))
+            total_out = _as_int(total.get("outBytesTotal"))
+        if not total_in:
+            total_in = sum(item.in_bytes_total for item in devices.values())
+        if not total_out:
+            total_out = sum(item.out_bytes_total for item in devices.values())
+        return ConnectionStats(
+            devices=devices,
+            total_in_bytes=total_in,
+            total_out_bytes=total_out,
+        )
+
+    def connections(self) -> dict[str, bool]:
+        """Подключён ли каждый известный Syncthing пир."""
+        stats = self.connection_stats()
+        return {device_id: info.connected for device_id, info in stats.devices.items()}
 
     def is_device_connected(self, device_id: str) -> bool:
         """Подключено ли конкретное устройство."""
         return self.connections().get(normalize_device_id(device_id), False)
+
+    def pause_device(self, device_id: str | None = None) -> None:
+        """Ставит на паузу одно устройство или весь обмен."""
+        params = {"device": normalize_device_id(device_id)} if device_id else None
+        self._request("POST", "/rest/system/pause", params=params)
+
+    def resume_device(self, device_id: str | None = None) -> None:
+        """Возобновляет обмен для устройства или для всех сразу."""
+        params = {"device": normalize_device_id(device_id)} if device_id else None
+        self._request("POST", "/rest/system/resume", params=params)
+
+    def pending_devices(self) -> list[PendingDevice]:
+        """Устройства, которые пытались подключиться без добавления в конфиг."""
+        data = self._request("GET", "/rest/cluster/pending/devices")
+        if not isinstance(data, Mapping):
+            raise SyncEngineError(tr("error.sync.pending_devices_invalid"))
+        result: list[PendingDevice] = []
+        for device_id, info in data.items():
+            if not isinstance(device_id, str) or not isinstance(info, Mapping):
+                raise SyncEngineError(tr("error.sync.pending_devices_invalid"))
+            normalized = normalize_device_id(device_id)
+            result.append(
+                PendingDevice(
+                    device_id=normalized,
+                    name=str(info.get("name", "")),
+                    address=str(info.get("address", "")),
+                    seen_at=str(info.get("time", "")),
+                )
+            )
+        result.sort(key=lambda item: (item.name.casefold(), item.device_id))
+        return result
+
+    def dismiss_pending_device(self, device_id: str) -> None:
+        """Убирает запись о попытке подключения устройства."""
+        normalized = normalize_device_id(device_id)
+        self._request(
+            "DELETE",
+            "/rest/cluster/pending/devices",
+            params={"device": normalized},
+        )
+
+    def pending_folders(self) -> list[PendingFolder]:
+        """Папки, которые удалённые устройства предложили расшарить."""
+        data = self._request("GET", "/rest/cluster/pending/folders")
+        if not isinstance(data, Mapping):
+            raise SyncEngineError(tr("error.sync.pending_folders_invalid"))
+        result: list[PendingFolder] = []
+        for folder_id, info in data.items():
+            if not isinstance(folder_id, str) or not isinstance(info, Mapping):
+                raise SyncEngineError(tr("error.sync.pending_folders_invalid"))
+            _validate_folder_id(folder_id)
+            raw_offers = info.get("offeredBy", {})
+            if not isinstance(raw_offers, Mapping):
+                raise SyncEngineError(tr("error.sync.pending_folders_invalid"))
+            offers: list[FolderOffer] = []
+            for device_id, offer in raw_offers.items():
+                if not isinstance(device_id, str) or not isinstance(offer, Mapping):
+                    raise SyncEngineError(tr("error.sync.pending_folders_invalid"))
+                offers.append(
+                    FolderOffer(
+                        device_id=normalize_device_id(device_id),
+                        label=str(offer.get("label", "")),
+                        seen_at=str(offer.get("time", "")),
+                        receive_encrypted=bool(offer.get("receiveEncrypted")),
+                        remote_encrypted=bool(offer.get("remoteEncrypted")),
+                    )
+                )
+            label = next((offer.label for offer in offers if offer.label.strip()), folder_id)
+            result.append(PendingFolder(folder_id=folder_id, label=label, offers=tuple(offers)))
+        result.sort(key=lambda item: (item.label.casefold(), item.folder_id))
+        return result
+
+    def dismiss_pending_folder(self, folder_id: str, device_id: str) -> None:
+        """Убирает предложение папки от конкретного устройства."""
+        _validate_folder_id(folder_id)
+        self._request(
+            "DELETE",
+            "/rest/cluster/pending/folders",
+            params={"folder": folder_id, "device": normalize_device_id(device_id)},
+        )
+
+    def folder_need(self, folder_id: str, *, perpage: int = 50) -> FolderNeed:
+        """Файлы, которые папка ждёт или уже передаёт."""
+        _validate_folder_id(folder_id)
+        data = self._request(
+            "GET",
+            "/rest/db/need",
+            params={"folder": folder_id, "perpage": str(max(1, perpage))},
+        )
+        if not isinstance(data, Mapping):
+            raise SyncEngineError(tr("error.sync.folder_need_invalid", folder_id=folder_id))
+
+        def collect(key: str, state: str) -> tuple[NeedFile, ...]:
+            raw = data.get(key, [])
+            if not isinstance(raw, list):
+                raise SyncEngineError(tr("error.sync.folder_need_invalid", folder_id=folder_id))
+            files: list[NeedFile] = []
+            for item in raw:
+                if not isinstance(item, Mapping):
+                    raise SyncEngineError(tr("error.sync.folder_need_invalid", folder_id=folder_id))
+                name = item.get("name")
+                if not isinstance(name, str):
+                    raise SyncEngineError(tr("error.sync.folder_need_invalid", folder_id=folder_id))
+                files.append(
+                    NeedFile(
+                        folder_id=folder_id,
+                        name=name,
+                        size=_as_int(item.get("size")),
+                        state=state,
+                    )
+                )
+            return tuple(files)
+
+        return FolderNeed(
+            folder_id=folder_id,
+            progress=collect("progress", "progress"),
+            queued=collect("queued", "queued"),
+        )
 
     def scan_folder(self, folder_id: str) -> None:
         """Просит Syncthing пересканировать папку."""

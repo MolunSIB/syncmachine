@@ -49,6 +49,7 @@ class SyncthingApi(Protocol):
         folder_type: FolderType,
         device_ids: tuple[str, ...],
         versioning: SyncthingVersioning | None = None,
+        paused: bool = False,
     ) -> object:
         """Создаёт папку или обновляет её параметры."""
 
@@ -99,8 +100,9 @@ class FolderService:
     def apply_folder(self, folder: FolderConfig) -> None:
         """Регистрирует пиров, создаёт папку в Syncthing и пишет метаданные."""
         self._apply_to_syncthing(folder)
-        meta = build_folder_meta(folder, self._identity.login, self._plugins)
-        save_folder_meta(self._syncmeta_root, meta)
+        if folder.is_managed():
+            meta = build_folder_meta(folder, self._identity.login, self._plugins)
+            save_folder_meta(self._syncmeta_root, meta)
         self.ensure_syncmeta()
         logger.info(tr("log.folder.saved", folder_id=folder.folder_id))
 
@@ -143,6 +145,8 @@ class FolderService:
     def reconcile_folder(self, folder: FolderConfig) -> None:
         """Создаёт папку в Syncthing и обновляет метаданные только при отличии."""
         self._apply_to_syncthing(folder)
+        if not folder.is_managed():
+            return
         meta = build_folder_meta(folder, self._identity.login, self._plugins)
         if self._meta_matches(folder.folder_id, meta):
             return
@@ -167,7 +171,7 @@ class FolderService:
         for peer in self._trusted_peers():
             if not peer.syncthing_device_id:
                 continue
-            self._syncthing.ensure_device(peer.syncthing_device_id, peer.hostname)
+            self._syncthing.ensure_device(peer.syncthing_device_id, peer.display_name)
             device_ids.append(peer.syncthing_device_id)
         self._syncthing.ensure_folder(
             SYNCMETA_FOLDER_ID,
@@ -180,19 +184,26 @@ class FolderService:
     def _apply_to_syncthing(self, folder: FolderConfig) -> None:
         folder.validate()
         peers = self._require_trusted(folder.peers)
-        device_ids: list[str] = []
+        device_names: dict[str, str] = {}
         for peer in peers:
             device_id = self._device_id(peer)
-            self._syncthing.ensure_device(device_id, peer.hostname)
-            device_ids.append(device_id)
+            device_names[device_id] = peer.display_name
+        for device_id in folder.remote_devices:
+            # Устройство могло быть принято из приглашения Syncthing: у нас
+            # нет его публичного ключа, но для обмена файлами достаточно ID.
+            device_names.setdefault(device_id, device_id)
+
+        for device_id, name in device_names.items():
+            self._syncthing.ensure_device(device_id, name)
 
         self._syncthing.ensure_folder(
             folder.folder_id,
             folder.label,
             folder.path,
             folder_type_for(folder.mode),
-            tuple(device_ids),
+            tuple(device_names),
             versioning_for(folder.versioning),
+            paused=folder.paused,
         )
 
     def override_folder(self, folder_id: str) -> None:

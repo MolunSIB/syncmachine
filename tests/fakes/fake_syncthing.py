@@ -46,6 +46,10 @@ class FakeSyncthing:
         self.devices: dict[str, dict[str, Any]] = {}
         self.folder_states: dict[str, dict[str, Any]] = {}
         self.connections: dict[str, dict[str, Any]] = {}
+        self.pending_devices: dict[str, dict[str, Any]] = {}
+        self.pending_folders: dict[str, dict[str, Any]] = {}
+        self.need: dict[str, dict[str, Any]] = {}
+        self.totals: dict[str, int] = {"inBytesTotal": 0, "outBytesTotal": 0}
         self.requests: list[dict[str, Any]] = []
         self.fail_status: int | None = None
 
@@ -95,8 +99,51 @@ class FakeSyncthing:
             }
             state.update(self.folder_states.get(folder_id, {}))
             return FakeResponse(200, state)
+        if method == "GET" and path == "/rest/db/need":
+            folder_id = (query.get("folder") or [""])[0]
+            if folder_id not in self.folders:
+                return FakeResponse(404, {"error": "no such folder"})
+            payload: dict[str, Any] = {"progress": [], "queued": [], "rest": []}
+            payload.update(self.need.get(folder_id, {}))
+            return FakeResponse(200, payload)
         if method == "GET" and path == "/rest/system/connections":
-            return FakeResponse(200, {"connections": self.connections})
+            return FakeResponse(200, {"connections": self.connections, "total": self.totals})
+        if method == "POST" and path in ("/rest/system/pause", "/rest/system/resume"):
+            paused = path.endswith("pause")
+            device = (query.get("device") or [None])[0]
+            targets = [device] if device is not None else list(self.connections.keys())
+            for target in targets:
+                if target in self.connections:
+                    self.connections[target]["paused"] = paused
+            return FakeResponse(200)
+        if method == "GET" and path == "/rest/cluster/pending/devices":
+            return FakeResponse(200, self.pending_devices)
+        if method == "DELETE" and path == "/rest/cluster/pending/devices":
+            device = (query.get("device") or [""])[0]
+            if device not in self.pending_devices:
+                return FakeResponse(404, {"error": "no such device"})
+            del self.pending_devices[device]
+            return FakeResponse(200)
+        if method == "GET" and path == "/rest/cluster/pending/folders":
+            device = (query.get("device") or [None])[0]
+            if device is None:
+                return FakeResponse(200, self.pending_folders)
+            filtered: dict[str, Any] = {}
+            for folder_id, info in self.pending_folders.items():
+                offers = info.get("offeredBy", {})
+                if device in offers:
+                    filtered[folder_id] = {"offeredBy": {device: offers[device]}}
+            return FakeResponse(200, filtered)
+        if method == "DELETE" and path == "/rest/cluster/pending/folders":
+            folder_id = (query.get("folder") or [""])[0]
+            device = (query.get("device") or [""])[0]
+            info = self.pending_folders.get(folder_id)
+            if info is None or device not in info.get("offeredBy", {}):
+                return FakeResponse(404, {"error": "no such folder"})
+            info["offeredBy"].pop(device)
+            if not info["offeredBy"]:
+                del self.pending_folders[folder_id]
+            return FakeResponse(200)
         if method == "POST" and path in (
             "/rest/db/scan",
             "/rest/db/override",

@@ -408,9 +408,43 @@ def test_relative_path_rejected() -> None:
 
 
 def test_bad_folder_id_rejected(tmp_path: Path) -> None:
-    """folder_id должен быть UUID без дефисов."""
-    folder = make_folder(tmp_path, folder_id="not-a-uuid")
+    """folder_id не может содержать разделители пути."""
+    folder = make_folder(tmp_path, folder_id="bad/id")
     with pytest.raises(ConfigError, match="folder_id"):
+        folder.validate()
+
+
+def test_external_folder_id_accepted(tmp_path: Path) -> None:
+    """Принятая из Syncthing папка может иметь произвольный id."""
+    folder = make_folder(tmp_path, folder_id="cpkn4-57ysy")
+
+    folder.validate()
+
+    assert folder.is_managed() is False
+
+
+def test_paused_and_remote_devices_roundtrip(tmp_path: Path) -> None:
+    """Пауза и внешние устройства сохраняются и читаются."""
+    device = "-".join(["B" * 7] * 8)
+    config = AppConfig()
+    config.upsert_folder(
+        make_folder(
+            tmp_path,
+            paused=True,
+            remote_devices=(device,),
+        )
+    )
+
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+
+    assert loaded.folders[0].paused is True
+    assert loaded.folders[0].remote_devices == (device,)
+
+
+def test_invalid_remote_device_rejected(tmp_path: Path) -> None:
+    """Некорректный device ID в папке отклоняется."""
+    folder = make_folder(tmp_path, remote_devices=("not-a-device",))
+    with pytest.raises(ConfigError, match="device ID"):
         folder.validate()
 
 

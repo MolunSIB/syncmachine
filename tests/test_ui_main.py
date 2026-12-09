@@ -27,7 +27,17 @@ from core.peer_store import Peer, PeerStatus, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
 from core.plugin_registry import PluginFailure, PluginRegistry
 from core.plugin_trust import PublisherTrustStore
-from core.sync_engine import FolderStatus, FolderType, SyncthingVersioning
+from core.sync_engine import (
+    ConnectionStats,
+    DeviceConnection,
+    FolderNeed,
+    FolderOffer,
+    FolderStatus,
+    FolderType,
+    PendingDevice,
+    PendingFolder,
+    SyncthingVersioning,
+)
 from tests.fakes.plugin_package import make_plugin_zip
 from ui.main_window import MainWindow
 
@@ -51,6 +61,11 @@ class FakeSyncthing:
         self.statuses: dict[str, FolderStatus] = {}
         self.connections_data: dict[str, bool] = {}
         self.error: str | None = None
+        self.global_paused = False
+        self.folder_pauses: dict[str, bool] = {}
+        self.pending_devices_data: dict[str, PendingDevice] = {}
+        self.pending_folders_data: dict[str, PendingFolder] = {}
+        self.needs: dict[str, FolderNeed] = {}
 
     def my_device_id(self) -> str:
         return LOCAL_DEVICE
@@ -67,6 +82,7 @@ class FakeSyncthing:
         folder_type: FolderType,
         device_ids: tuple[str, ...],
         versioning: SyncthingVersioning | None = None,
+        paused: bool = False,
     ) -> object:
         self.folders[folder_id] = (label, path, folder_type, tuple(device_ids))
         self.versioning[folder_id] = versioning or SyncthingVersioning()
@@ -89,6 +105,52 @@ class FakeSyncthing:
 
             raise SyncEngineError(self.error)
         return dict(self.connections_data)
+
+    def connection_stats(self) -> ConnectionStats:
+        if self.error is not None:
+            from core.errors import SyncEngineError
+
+            raise SyncEngineError(self.error)
+        devices = {
+            device_id: DeviceConnection(
+                device_id=device_id,
+                connected=connected,
+                paused=self.global_paused,
+                address="10.0.0.2:22000" if connected else "",
+                client_version="v2.0.0" if connected else "",
+                in_bytes_total=0,
+                out_bytes_total=0,
+            )
+            for device_id, connected in self.connections_data.items()
+        }
+        return ConnectionStats(devices=devices, total_in_bytes=0, total_out_bytes=0)
+
+    def pause_device(self, device_id: str | None = None) -> None:
+        self.global_paused = True
+
+    def resume_device(self, device_id: str | None = None) -> None:
+        self.global_paused = False
+
+    def set_folder_paused(self, folder_id: str, paused: bool) -> None:
+        self.folder_pauses[folder_id] = paused
+
+    def pending_devices(self) -> list[PendingDevice]:
+        return list(self.pending_devices_data.values())
+
+    def dismiss_pending_device(self, device_id: str) -> None:
+        self.pending_devices_data.pop(device_id, None)
+
+    def pending_folders(self) -> list[PendingFolder]:
+        return list(self.pending_folders_data.values())
+
+    def dismiss_pending_folder(self, folder_id: str, device_id: str) -> None:
+        self.pending_folders_data.pop(folder_id, None)
+
+    def folder_need(self, folder_id: str, *, perpage: int = 50) -> FolderNeed:
+        return self.needs.get(
+            folder_id,
+            FolderNeed(folder_id=folder_id, progress=(), queued=()),
+        )
 
     def scan_folder(self, folder_id: str) -> None:
         self.scanned.append(folder_id)
@@ -226,6 +288,7 @@ class FakeFolderDialog:
         peers: object,
         folder: FolderConfig | None,
         parent: object = None,
+        **kwargs: object,
     ) -> None:
         FakeFolderDialog.last_folder = folder
 
@@ -1183,3 +1246,109 @@ def test_plugin_manager_installs_trusted_zip(
 
     qtbot.waitUntil(lambda: not window._quarantine_packages, timeout=5000)  # type: ignore[attr-defined]
     assert "0" in window.plugins_quarantine_chip.text()
+
+
+def test_pending_device_can_be_accepted(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Ожидающее устройство принимается и исчезает из запросов."""
+    env = make_env(qtbot, tmp_path)
+    env.client.pending_devices_data[DEVICE_B] = PendingDevice(
+        device_id=DEVICE_B,
+        name="PC-B",
+        address="10.0.0.3:22000",
+        seen_at="2026-01-01T00:00:00Z",
+    )
+
+    env.window.refresh_statuses()
+
+    qtbot.waitUntil(lambda: env.window.requests_list.count() == 1, timeout=5000)
+    assert env.window.requests_group.isHidden() is False
+    env.window.requests_list.setCurrentRow(0)
+    env.window.accept_request()
+
+    qtbot.waitUntil(lambda: DEVICE_B in env.client.devices, timeout=5000)
+    qtbot.waitUntil(lambda: not env.client.pending_devices_data, timeout=5000)
+
+
+def test_global_pause_toggles_activity_page(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Кнопка паузы на странице синхронизации останавливает обмен."""
+    env = make_env(qtbot, tmp_path)
+    env.window.show_section("activity")
+
+    assert env.window.stack.currentIndex() == 4
+    with qtbot.waitSignal(
+        env.window.activity_panel.toggle_global_pause,
+        timeout=2000,
+    ):
+        qtbot.mouseClick(
+            env.window.activity_panel.pause_button,
+            Qt.MouseButton.LeftButton,
+        )
+
+    qtbot.waitUntil(lambda: env.client.global_paused is True, timeout=5000)
+    qtbot.waitUntil(lambda: env.window._paused is True, timeout=5000)  # type: ignore[attr-defined]
+
+
+def test_folder_pause_is_persisted(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Пауза отдельной папки уходит в Syncthing и сохраняется в конфигурации."""
+    env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))
+    env.window.refresh_statuses()
+
+    env.window.set_folder_paused(FOLDER_ID, True)
+
+    qtbot.waitUntil(
+        lambda: env.client.folder_pauses.get(FOLDER_ID) is True,
+        timeout=5000,
+    )
+    qtbot.waitUntil(
+        lambda: env.config.get_folder(FOLDER_ID).paused is True,
+        timeout=5000,
+    )
+    saved = load_config(tmp_path / "config.json")
+    assert saved.get_folder(FOLDER_ID).paused is True
+
+
+def test_incoming_folder_opens_configure_dialog(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Принятие предложенной папки открывает диалог с её настоящим id."""
+    env = make_env(qtbot, tmp_path)
+    env.client.pending_folders_data["cpkn4-57ysy"] = PendingFolder(
+        folder_id="cpkn4-57ysy",
+        label="Мир",
+        offers=(FolderOffer(DEVICE_B, "Мир", "2026-01-01T00:00:00Z"),),
+    )
+    env.window.refresh_statuses()
+    qtbot.waitUntil(lambda: env.window.requests_list.count() == 1, timeout=5000)
+
+    captured: dict[str, object] = {}
+
+    class Dialog:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            captured.update(kwargs)
+            self.folder = None
+
+        def exec(self) -> QDialog.DialogCode:
+            return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr("ui.main_window.FolderDialog", Dialog)
+    env.window.requests_list.setCurrentRow(0)
+    env.window.accept_request()
+
+    assert captured["folder_id"] == "cpkn4-57ysy"
+    assert captured["initial_label"] == "Мир"
+    assert captured["remote_devices"] == (DEVICE_B,)

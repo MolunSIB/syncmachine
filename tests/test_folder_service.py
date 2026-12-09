@@ -35,6 +35,7 @@ class FakeSyncthing:
         self.devices: dict[str, str] = {}
         self.folders: dict[str, tuple[str, str, FolderType, tuple[str, ...]]] = {}
         self.versioning: dict[str, SyncthingVersioning] = {}
+        self.paused: dict[str, bool] = {}
         self.removed: list[str] = []
         self.overridden: list[str] = []
         self.reverted: list[str] = []
@@ -56,10 +57,12 @@ class FakeSyncthing:
         folder_type: FolderType,
         device_ids: tuple[str, ...],
         versioning: SyncthingVersioning | None = None,
+        paused: bool = False,
     ) -> object:
         self._check()
         self.folders[folder_id] = (label, path, folder_type, tuple(device_ids))
         self.versioning[folder_id] = versioning or SyncthingVersioning()
+        self.paused[folder_id] = paused
         return object()
 
     def remove_folder(self, folder_id: str) -> None:
@@ -523,3 +526,23 @@ def test_reconcile_without_folders_and_peers_is_noop(tmp_path: Path) -> None:
     service.reconcile([])
 
     assert client.folders == {}
+
+
+def test_apply_folder_includes_external_device_and_pause(tmp_path: Path) -> None:
+    """Принятая извне папка подключает чужой device ID и сохраняет паузу."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    client = FakeSyncthing()
+    service = make_service(tmp_path, store, client)
+    folder = make_folder(tmp_path, folder_id="cpkn4-57ysy")
+    folder.remote_devices = (DEVICE_B,)
+    folder.paused = True
+    normalized = "-".join(DEVICE_B[index : index + 7] for index in range(0, 56, 7))
+
+    service.apply_folder(folder)
+
+    assert client.devices[normalized] == normalized
+    assert client.folders["cpkn4-57ysy"][3] == (normalized,)
+    assert client.paused["cpkn4-57ysy"] is True
+    # Чужая папка не публикует метаданные в _syncmeta.
+    meta_dir = service.syncmeta_root / "peers" / service._identity.login / "folders"
+    assert not list(meta_dir.glob("*.json"))

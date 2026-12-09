@@ -25,6 +25,7 @@ from core.logging_setup import log_audit
 logger = logging.getLogger(__name__)
 
 STORE_VERSION = 1
+NICKNAME_MAX_LENGTH = 64
 
 
 class PeerStatus(StrEnum):
@@ -58,6 +59,12 @@ class Peer:
     last_seen: str | None = None
     syncthing_device_id: str | None = None
     trusted_at: str | None = None
+    nickname: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        """Понятное имя пира: никнейм, иначе имя компьютера."""
+        return (self.nickname or "").strip() or self.hostname
 
     def validate(self) -> None:
         """Проверяет целостность записи и инвариант доверия."""
@@ -71,6 +78,17 @@ class Peer:
             raise TrustError(tr("error.peer.login_key_mismatch", login=self.login))
         if not self.hostname.strip():
             raise TrustError(tr("error.peer.hostname_empty", login=self.login))
+        if self.nickname is not None:
+            if not isinstance(self.nickname, str):
+                raise TrustError(tr("error.peer.nickname_invalid", login=self.login))
+            if len(self.nickname.strip()) > NICKNAME_MAX_LENGTH:
+                raise TrustError(
+                    tr(
+                        "error.peer.nickname_too_long",
+                        login=self.login,
+                        limit=NICKNAME_MAX_LENGTH,
+                    )
+                )
 
     def to_dict(self) -> dict[str, object]:
         """Представление для peer_store.json."""
@@ -84,6 +102,7 @@ class Peer:
             "last_seen": self.last_seen,
             "syncthing_device_id": self.syncthing_device_id,
             "trusted_at": self.trusted_at,
+            "nickname": self.nickname,
         }
 
     @classmethod
@@ -114,6 +133,7 @@ class Peer:
             last_seen=_optional_str(data, "last_seen"),
             syncthing_device_id=_optional_str(data, "syncthing_device_id"),
             trusted_at=_optional_str(data, "trusted_at"),
+            nickname=_optional_str(data, "nickname"),
         )
         peer.validate()
         return peer
@@ -318,6 +338,18 @@ class PeerStore:
         updated = replace(peer, syncthing_device_id=device_id)
         self._peers[login] = updated
         self.save()
+        return updated
+
+    def set_nickname(self, login: str, nickname: str | None) -> Peer:
+        """Задаёт понятное имя пира; пустая строка сбрасывает никнейм."""
+        self._ensure_loaded()
+        peer = self._require(login)
+        cleaned = nickname.strip() if isinstance(nickname, str) else ""
+        updated = replace(peer, nickname=cleaned or None)
+        updated.validate()
+        self._peers[login] = updated
+        self.save()
+        logger.info(tr("log.peer.nickname_changed", login=login))
         return updated
 
     def _set_status(self, login: str, status: PeerStatus) -> Peer:

@@ -404,3 +404,119 @@ def test_send_only_need_files_make_out_of_sync(
     assert status.need_files == 3
     assert status.has_pending_changes() is True
     assert status.app_state() is SyncState.OUT_OF_SYNC
+
+
+def test_ensure_folder_sets_paused(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Пауза папки передаётся в конфигурацию Syncthing."""
+    client.ensure_folder(
+        FOLDER_ID,
+        "Сервер",
+        "D:/mc",
+        FolderType.SEND_RECEIVE,
+        (),
+        paused=True,
+    )
+
+    assert fake.folders[FOLDER_ID]["paused"] is True
+
+
+def test_set_folder_paused(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Отдельный вызов меняет только флаг paused."""
+    client.ensure_folder(FOLDER_ID, "Сервер", "D:/mc", FolderType.SEND_RECEIVE, ())
+
+    client.set_folder_paused(FOLDER_ID, True)
+
+    assert fake.folders[FOLDER_ID]["paused"] is True
+    assert fake.requests[-1]["method"] == "PATCH"
+
+
+def test_pending_devices_and_dismiss(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Ожидающие устройства читаются и удаляются по device ID."""
+    fake.pending_devices[REMOTE_DEVICE] = {
+        "time": "2024-01-01T00:00:00Z",
+        "name": "Friend",
+        "address": "10.0.0.2:22000",
+    }
+
+    pending = client.pending_devices()
+
+    assert [item.device_id for item in pending] == [REMOTE_DEVICE]
+    assert pending[0].display_name == "Friend"
+
+    client.dismiss_pending_device(REMOTE_DEVICE)
+
+    assert fake.pending_devices == {}
+
+
+def test_pending_folders_and_dismiss(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Предложенные папки и их отправители читаются, отклоняются точечно."""
+    fake.pending_folders["cpkn4-57ysy"] = {
+        "offeredBy": {
+            REMOTE_DEVICE: {
+                "time": "2024-01-01T00:00:00Z",
+                "label": "Мир",
+                "receiveEncrypted": False,
+                "remoteEncrypted": False,
+            }
+        }
+    }
+
+    pending = client.pending_folders()
+
+    assert len(pending) == 1
+    assert pending[0].folder_id == "cpkn4-57ysy"
+    assert pending[0].label == "Мир"
+    assert pending[0].offerer_ids == (REMOTE_DEVICE,)
+
+    client.dismiss_pending_folder("cpkn4-57ysy", REMOTE_DEVICE)
+
+    assert fake.pending_folders == {}
+
+
+def test_folder_need(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Очередь файлов делится на передаваемые и ожидающие."""
+    fake.folders[FOLDER_ID] = {"id": FOLDER_ID, "path": "D:/mc", "devices": []}
+    fake.need[FOLDER_ID] = {
+        "progress": [{"name": "world/level.dat", "size": 1024}],
+        "queued": [{"name": "world/region/r.0.0.mca", "size": 2048}],
+    }
+
+    need = client.folder_need(FOLDER_ID)
+
+    assert [item.name for item in need.progress] == ["world/level.dat"]
+    assert [item.name for item in need.queued] == ["world/region/r.0.0.mca"]
+    assert need.queued_bytes == 3072
+    assert need.files[0].is_progress is True
+
+
+def test_connection_stats(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Подробные подключения содержат адрес, версию и счётчики."""
+    fake.connections[REMOTE_DEVICE] = {
+        "connected": True,
+        "paused": False,
+        "address": "10.0.0.2:22000",
+        "clientVersion": "v2.0.0",
+        "inBytesTotal": 100,
+        "outBytesTotal": 200,
+    }
+    fake.totals = {"inBytesTotal": 100, "outBytesTotal": 200}
+
+    stats = client.connection_stats()
+
+    info = stats.devices[REMOTE_DEVICE]
+    assert info.connected is True
+    assert info.address == "10.0.0.2:22000"
+    assert info.client_version == "v2.0.0"
+    assert stats.total_in_bytes == 100
+    assert stats.total_out_bytes == 200
+
+
+def test_pause_and_resume(client: SyncthingClient, fake: FakeSyncthing) -> None:
+    """Глобальная пауза и возобновление идут в system/pause|resume."""
+    client.pause_device()
+    assert fake.requests[-1]["path"] == "/rest/system/pause"
+    assert fake.requests[-1]["query"] == {}
+
+    client.resume_device(REMOTE_DEVICE)
+    assert fake.requests[-1]["path"] == "/rest/system/resume"
+    assert fake.requests[-1]["query"]["device"] == [REMOTE_DEVICE]

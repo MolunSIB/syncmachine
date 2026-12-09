@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QPlainTextEdit,
     QPushButton,
@@ -35,6 +36,7 @@ from core.invite import Invite, decode_invite, encode_invite
 from core.peer_store import Peer, PeerStatus, PeerStore
 from core.sync_engine import SyncthingClient
 from ui.async_task import TaskRunner
+from ui.table_sizing import configure_table_sizing
 
 _STATUS_KEYS = {
     PeerStatus.PENDING: "ui.peer_status.pending",
@@ -86,7 +88,7 @@ class PeersPanel(QWidget):
         self._runner = TaskRunner(self)
         self._connections: dict[str, bool] | None = None
 
-        self.table = QTableWidget(0, 5, self)
+        self.table = QTableWidget(0, 7, self)
         self.table.setHorizontalHeaderLabels(
             [
                 tr("ui.peers.login"),
@@ -94,21 +96,30 @@ class PeersPanel(QWidget):
                 tr("ui.peers.status"),
                 tr("ui.peers.device_id"),
                 tr("ui.peers.network"),
+                tr("ui.peers.display_name"),
+                tr("ui.peers.direction"),
             ]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        configure_table_sizing(
+            self.table,
+            stretch_column=3,
+            widths={0: 160, 1: 150, 2: 120, 4: 100, 5: 160, 6: 150},
+        )
+        self.table.itemDoubleClicked.connect(self._on_double_click)
 
         self.trust_button = QPushButton(tr("ui.peers.trust"), self)
         self.reject_button = QPushButton(tr("ui.peers.reject"), self)
         self.revoke_button = QPushButton(tr("ui.peers.revoke"), self)
+        self.rename_button = QPushButton(tr("ui.peers.rename"), self)
         self.invite_button = QPushButton(tr("ui.peers.invite"), self)
         self.add_button = QPushButton(tr("ui.peers.add_by_code"), self)
         self.trust_button.clicked.connect(lambda: self._change_status("trust"))
         self.reject_button.clicked.connect(lambda: self._change_status("reject"))
         self.revoke_button.clicked.connect(lambda: self._change_status("revoke"))
+        self.rename_button.clicked.connect(self._rename_selected)
         self.invite_button.clicked.connect(self._invite)
         self.add_button.clicked.connect(self._add_by_code)
 
@@ -120,6 +131,7 @@ class PeersPanel(QWidget):
             self.trust_button,
             self.reject_button,
             self.revoke_button,
+            self.rename_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -159,16 +171,25 @@ class PeersPanel(QWidget):
         for row, peer in enumerate(peers):
             login_item = QTableWidgetItem(peer.login)
             login_item.setData(Qt.ItemDataRole.UserRole, peer.login)
+            login_item.setToolTip(peer.login)
             self.table.setItem(row, 0, login_item)
-            self.table.setItem(row, 1, QTableWidgetItem(peer.hostname))
+            hostname_item = QTableWidgetItem(peer.hostname)
+            hostname_item.setToolTip(peer.hostname)
+            self.table.setItem(row, 1, hostname_item)
             self.table.setItem(
                 row,
                 2,
                 QTableWidgetItem(tr(_STATUS_KEYS.get(peer.status, "ui.status.unknown"))),
             )
-            self.table.setItem(row, 3, QTableWidgetItem(peer.syncthing_device_id or ""))
+            device_item = QTableWidgetItem(peer.syncthing_device_id or "")
+            device_item.setToolTip(peer.syncthing_device_id or "")
+            self.table.setItem(row, 3, device_item)
             self.table.setItem(row, 4, QTableWidgetItem(self._network_text(peer)))
-        self.table.resizeColumnsToContents()
+            name_item = QTableWidgetItem(peer.display_name)
+            name_item.setData(Qt.ItemDataRole.UserRole, peer.login)
+            name_item.setToolTip(tr("ui.peers.rename_hint"))
+            self.table.setItem(row, 5, name_item)
+            self.table.setItem(row, 6, QTableWidgetItem(self._direction_text(peer)))
         matched = False
         if selected is not None:
             for row, peer in enumerate(peers):
@@ -225,6 +246,61 @@ class PeersPanel(QWidget):
             return tr("ui.peers.network_unknown")
         key = "ui.peers.network_online" if connected else "ui.peers.network_offline"
         return tr(key)
+
+    def _direction_text(self, peer: Peer) -> str:
+        """Показывает, кто кого добавил: обмен, ожидание или отказ."""
+        if peer.status is PeerStatus.TRUSTED:
+            connected = (
+                self._connections is not None
+                and peer.syncthing_device_id is not None
+                and self._connections.get(_device_key(peer.syncthing_device_id), False)
+            )
+            key = "ui.peers.direction_mutual" if connected else "ui.peers.direction_trusted"
+            return tr(key)
+        if peer.status is PeerStatus.REJECTED:
+            return tr("ui.peers.direction_rejected")
+        return tr("ui.peers.direction_pending")
+
+    def _on_double_click(self, item: QTableWidgetItem) -> None:
+        if item.column() == 5:
+            self._rename_selected()
+
+    def _rename_selected(self) -> None:
+        login = self.selected_login()
+        if login is None:
+            self._show_status(tr("ui.peers.select"), error=True)
+            return
+        peer = self._store.get(login)
+        current = peer.nickname if peer is not None and peer.nickname else ""
+        nickname, accepted = QInputDialog.getText(
+            self,
+            tr("ui.peers.rename_title"),
+            tr("ui.peers.rename_prompt", login=login),
+            text=current,
+        )
+        if not accepted:
+            return
+        self.set_nickname(login, nickname)
+
+    def set_nickname(self, login: str, nickname: str) -> None:
+        """Сохраняет никнейм пира в фоне."""
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._store.set_nickname(login, nickname),
+            on_success=self._nickname_changed,
+            on_error=self._nickname_failed,
+        )
+
+    def _nickname_changed(self, peer: object) -> None:
+        self._set_busy(False)
+        self.refresh()
+        login = peer.login if isinstance(peer, Peer) else ""
+        self._show_status(tr("ui.peers.renamed", login=login))
+        self.changed.emit()
+
+    def _nickname_failed(self, message: str) -> None:
+        self._set_busy(False)
+        self._show_status(message, error=True)
 
     def _change_status(self, operation: str) -> None:
         login = self.selected_login()
@@ -310,6 +386,7 @@ class PeersPanel(QWidget):
             self.trust_button,
             self.reject_button,
             self.revoke_button,
+            self.rename_button,
             self.invite_button,
             self.add_button,
         ):
@@ -348,6 +425,7 @@ class PeersDialog(QDialog):
         self.trust_button = self.panel.trust_button
         self.reject_button = self.panel.reject_button
         self.revoke_button = self.panel.revoke_button
+        self.rename_button = self.panel.rename_button
         self.invite_button = self.panel.invite_button
         self.add_button = self.panel.add_button
         self.status_label = self.panel.status_label

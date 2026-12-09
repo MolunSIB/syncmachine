@@ -10,8 +10,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
     QKeySequence,
+    QResizeEvent,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -43,6 +45,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -84,7 +87,16 @@ from core.plugin_registry import (
     default_plugins_dir,
 )
 from core.plugin_trust import PublisherTrustStore
-from core.sync_engine import FolderStatus, SyncState, SyncthingClient
+from core.sync_engine import (
+    ConnectionStats,
+    DeviceConnection,
+    FolderNeed,
+    FolderStatus,
+    PendingDevice,
+    PendingFolder,
+    SyncState,
+    SyncthingClient,
+)
 from core.versions import FileVersion, VersionScanReport, scan_versions
 from ui.async_task import TaskRunner
 from ui.conflicts_dialog import ConflictDialog
@@ -93,7 +105,9 @@ from ui.formatting import format_bytes
 from ui.notifications import NotificationStack, confirm
 from ui.peers_dialog import PeersPanel
 from ui.settings_drawer import SettingsDrawer
+from ui.sync_activity import SyncActivityPanel
 from ui.sync_overview import SyncOverview
+from ui.table_sizing import configure_table_sizing
 from ui.theme import build_stylesheet, resolve_theme, status_color
 from ui.versions_dialog import VersionsDialog
 
@@ -116,8 +130,8 @@ _STATUS_ORDER = {
     "unknown": 4,
 }
 
-_SECTIONS = ("folders", "peers", "plugins", "log")
-_SECTION_INDEX = {"folders": 0, "peers": 1, "plugins": 2, "log": 3}
+_SECTIONS = ("folders", "peers", "plugins", "log", "activity")
+_SECTION_INDEX = {"folders": 0, "peers": 1, "plugins": 2, "log": 3, "activity": 4}
 
 
 def _device_key(device_id: str) -> str:
@@ -133,6 +147,10 @@ class _StatusSnapshot:
     details: dict[str, FolderStatus]
     connections: dict[str, bool] | None
     error: str | None
+    device_stats: ConnectionStats | None = None
+    needs: dict[str, FolderNeed] = field(default_factory=dict)
+    pending_devices: tuple[PendingDevice, ...] = ()
+    pending_folders: tuple[PendingFolder, ...] = ()
 
 
 _LOG_TAIL_LINES = 200
@@ -244,6 +262,7 @@ class MainWindow(QMainWindow):
         self._runner = TaskRunner(self)
         self._busy = False
         self._status_task = False
+        self._status_refresh_pending = False
         self._conflict_task = False
         self._version_task = False
         self._last_status_error: str | None = None
@@ -261,6 +280,15 @@ class MainWindow(QMainWindow):
         self._locale = get_locale()
         self._connection_state = "unknown"
         self._status_generation = 0
+        self._device_stats: ConnectionStats | None = None
+        self._folder_needs: dict[str, FolderNeed] = {}
+        self._pending_devices: tuple[PendingDevice, ...] = ()
+        self._pending_folders: tuple[PendingFolder, ...] = ()
+        self._paused = False
+        self._traffic: tuple[int, int, float] | None = None
+        self._speed_in: float | None = None
+        self._speed_out: float | None = None
+        self._pending_share: tuple[str, tuple[str, ...]] | None = None
 
         self.setWindowTitle(tr("ui.main.title"))
         self.resize(1120, 760)
@@ -301,18 +329,26 @@ class MainWindow(QMainWindow):
         content = QWidget(central)
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(16, 12, 16, 8)
-        self.notifications = NotificationStack(content)
-        content_layout.addWidget(self.notifications)
 
         self.stack = QStackedWidget(content)
         self.folders_page = self._build_folders_page()
         self.peers_page = self._build_peers_page()
         self.plugins_page = self._build_plugins_page()
         self.log_page = self._build_log_page()
-        for page in (self.folders_page, self.peers_page, self.plugins_page, self.log_page):
+        self.activity_page = self._build_activity_page()
+        for page in (
+            self.folders_page,
+            self.peers_page,
+            self.plugins_page,
+            self.log_page,
+            self.activity_page,
+        ):
             self.stack.addWidget(page)
         content_layout.addWidget(self.stack, 1)
         outer.addWidget(content, 1)
+
+        self.notifications = NotificationStack(central)
+        self.notifications.layout_changed.connect(self._place_notifications)
 
         self.drawer = SettingsDrawer(
             self._config,
@@ -330,6 +366,32 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self.status_label, 1)
 
         self._update_buttons()
+        self._place_notifications()
+
+    def _place_notifications(self) -> None:
+        """Ставит стопку уведомлений поверх содержимого, не сдвигая его."""
+        central = self.centralWidget()
+        if central is None or not hasattr(self, "notifications"):
+            return
+        if self.notifications.count() == 0:
+            self.notifications.setVisible(False)
+            return
+        self.notifications.setVisible(True)
+        margin = 16
+        available = max(200, central.width() - 2 * margin)
+        width = min(400, available)
+        self.notifications.setFixedWidth(width)
+        layout = self.notifications.layout()
+        if layout is not None:
+            layout.activate()
+        hint_height = self.notifications.sizeHint().height()
+        if hint_height <= 0 and layout is not None:
+            hint_height = layout.sizeHint().height()
+        height = max(60, min(hint_height, max(60, central.height() - 2 * margin)))
+        x = max(margin, central.width() - width - margin)
+        y = max(margin, central.height() - height - margin)
+        self.notifications.setGeometry(x, y, width, height)
+        self.notifications.raise_()
 
     def _build_sidebar(self, parent: QWidget) -> QFrame:
         sidebar = QFrame(parent)
@@ -349,10 +411,17 @@ class MainWindow(QMainWindow):
         layout.addSpacing(14)
 
         self.nav_folders = self._nav_button(sidebar, tr("ui.main.nav_folders"), "folders")
+        self.nav_activity = self._nav_button(sidebar, tr("ui.main.nav_activity"), "activity")
         self.nav_peers = self._nav_button(sidebar, tr("ui.main.nav_peers"), "peers")
         self.nav_plugins = self._nav_button(sidebar, tr("ui.main.nav_plugins"), "plugins")
         self.nav_log = self._nav_button(sidebar, tr("ui.main.nav_log"), "log")
-        for button in (self.nav_folders, self.nav_peers, self.nav_plugins, self.nav_log):
+        for button in (
+            self.nav_folders,
+            self.nav_activity,
+            self.nav_peers,
+            self.nav_plugins,
+            self.nav_log,
+        ):
             layout.addWidget(button)
 
         self.nav_settings = QPushButton(tr("ui.main.nav_settings"), sidebar)
@@ -481,7 +550,11 @@ class MainWindow(QMainWindow):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        configure_table_sizing(
+            self.table,
+            stretch_column=1,
+            widths={0: 160, 2: 130, 3: 110, 4: 100, 5: 100, 6: 140},
+        )
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.itemDoubleClicked.connect(lambda _item: self.edit_folder())
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -540,6 +613,37 @@ class MainWindow(QMainWindow):
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+
+        self.requests_group = QGroupBox(tr("ui.main.requests_title"), page)
+        requests_layout = QVBoxLayout(self.requests_group)
+        self.requests_hint = QLabel(tr("ui.main.requests_hint"), self.requests_group)
+        self.requests_hint.setObjectName("hint")
+        self.requests_hint.setWordWrap(True)
+        requests_layout.addWidget(self.requests_hint)
+        self.requests_list = QListWidget(self.requests_group)
+        self.requests_list.setMaximumHeight(112)
+        self.requests_list.currentItemChanged.connect(lambda *_: self._update_requests_buttons())
+        requests_layout.addWidget(self.requests_list)
+        request_buttons = QHBoxLayout()
+        self.request_accept_button = QPushButton(tr("ui.main.request_accept"), self.requests_group)
+        self.request_accept_button.setObjectName("primary")
+        self.request_dismiss_button = QPushButton(
+            tr("ui.main.request_dismiss"), self.requests_group
+        )
+        self.requests_refresh_button = QPushButton(
+            tr("ui.main.requests_refresh"), self.requests_group
+        )
+        self.request_accept_button.clicked.connect(self.accept_request)
+        self.request_dismiss_button.clicked.connect(self.dismiss_request)
+        self.requests_refresh_button.clicked.connect(self.refresh_statuses)
+        request_buttons.addWidget(self.request_accept_button)
+        request_buttons.addWidget(self.request_dismiss_button)
+        request_buttons.addStretch(1)
+        request_buttons.addWidget(self.requests_refresh_button)
+        requests_layout.addLayout(request_buttons)
+        self.requests_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.requests_group.setVisible(False)
+        layout.addWidget(self.requests_group)
 
         self.peers_panel = PeersPanel(
             self._peer_store,
@@ -727,6 +831,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.log_view, 1)
         return page
 
+    def _build_activity_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.activity_panel = SyncActivityPanel(page)
+        self.activity_panel.refresh_requested.connect(self.refresh_statuses)
+        self.activity_panel.toggle_global_pause.connect(self.toggle_global_pause)
+        self.activity_panel.folder_pause_requested.connect(self.set_folder_paused)
+        layout.addWidget(self.activity_panel, 1)
+        return page
+
     def _install_shortcuts(self) -> None:
         self._shortcuts = [
             self._shortcut("Ctrl+N", self.add_folder),
@@ -754,6 +869,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(_SECTION_INDEX[section])
         button = {
             "folders": self.nav_folders,
+            "activity": self.nav_activity,
             "peers": self.nav_peers,
             "plugins": self.nav_plugins,
             "log": self.nav_log,
@@ -761,6 +877,8 @@ class MainWindow(QMainWindow):
         button.setChecked(True)
         if section == "log":
             self._refresh_log_view()
+        elif section == "activity":
+            self._update_activity()
 
     def _focus_search(self) -> None:
         self.show_section("folders")
@@ -812,7 +930,6 @@ class MainWindow(QMainWindow):
             versioning_item.setToolTip(tr("ui.folder.versioning_hint"))
             self.table.setItem(row, 6, versioning_item)
         self.table.blockSignals(False)
-        self.table.resizeColumnsToContents()
 
         if selected is not None:
             row = self._row_for(selected)
@@ -898,7 +1015,7 @@ class MainWindow(QMainWindow):
         names: list[str] = []
         for login in folder.peers:
             peer = self._peer_store.get(login)
-            names.append(peer.hostname if peer is not None else login)
+            names.append(peer.display_name if peer is not None else login)
         return ", ".join(names) or "—"
 
     def _plugin_titles(self, folder: FolderConfig) -> str:
@@ -954,6 +1071,210 @@ class MainWindow(QMainWindow):
         """Обновляет таблицу папок и служебные метаданные после правки пиров."""
         self.refresh_folders()
         self._ensure_syncmeta()
+
+    # --- запросы Syncthing ------------------------------------------------------
+
+    def _refresh_requests(self) -> None:
+        """Показывает устройства и папки, которые ждут решения."""
+        if not hasattr(self, "requests_list"):
+            return
+        self.requests_list.blockSignals(True)
+        self.requests_list.clear()
+        for device in self._pending_devices:
+            item = QListWidgetItem(
+                tr(
+                    "ui.main.request_device",
+                    name=device.display_name,
+                    address=device.address or "—",
+                )
+            )
+            item.setData(
+                Qt.ItemDataRole.UserRole,
+                {
+                    "kind": "device",
+                    "device_id": device.device_id,
+                    "name": device.display_name,
+                },
+            )
+            item.setToolTip(device.device_id)
+            self.requests_list.addItem(item)
+        for folder in self._pending_folders:
+            item = QListWidgetItem(
+                tr(
+                    "ui.main.request_folder",
+                    label=folder.label,
+                    devices=", ".join(folder.offerer_ids),
+                )
+            )
+            item.setData(
+                Qt.ItemDataRole.UserRole,
+                {
+                    "kind": "folder",
+                    "folder_id": folder.folder_id,
+                    "label": folder.label,
+                    "devices": list(folder.offerer_ids),
+                },
+            )
+            item.setToolTip(folder.folder_id)
+            self.requests_list.addItem(item)
+        self.requests_list.blockSignals(False)
+        count = self.requests_list.count()
+        row_height = self.requests_list.sizeHintForRow(0) if count else 0
+        if row_height <= 0:
+            row_height = 26
+        frame = 2 * self.requests_list.frameWidth()
+        self.requests_list.setMaximumHeight(min(112, count * row_height + frame + 2))
+        self.requests_list.viewport().update()
+        self.requests_group.setVisible(count > 0)
+        if count:
+            self.requests_hint.setText(tr("ui.main.requests_count", count=count))
+        self._update_requests_buttons()
+
+    def _selected_request(self) -> dict[str, object] | None:
+        item = self.requests_list.currentItem()
+        if item is None:
+            return None
+        data = item.data(Qt.ItemDataRole.UserRole)
+        return dict(data) if isinstance(data, dict) else None
+
+    def _update_requests_buttons(self) -> None:
+        if not hasattr(self, "request_accept_button"):
+            return
+        enabled = not self._busy and self._selected_request() is not None
+        self.request_accept_button.setEnabled(enabled)
+        self.request_dismiss_button.setEnabled(enabled)
+        self.requests_refresh_button.setEnabled(not self._busy)
+
+    def accept_request(self) -> None:
+        """Принимает выбранное устройство или предложенную папку."""
+        data = self._selected_request()
+        if data is None:
+            return
+        if data.get("kind") == "device":
+            self._accept_device(str(data["device_id"]), str(data["name"]))
+        elif data.get("kind") == "folder":
+            self._accept_folder(
+                str(data["folder_id"]),
+                str(data["label"]),
+                self._request_devices(data),
+            )
+
+    @staticmethod
+    def _request_devices(data: dict[str, object]) -> tuple[str, ...]:
+        raw = data.get("devices")
+        if not isinstance(raw, list):
+            return ()
+        return tuple(str(item) for item in raw)
+
+    def _accept_device(self, device_id: str, name: str) -> None:
+        client = self._client
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._do_accept_device(client, device_id, name),
+            on_success=lambda _result: self._request_done(
+                tr("ui.main.request_device_accepted", name=name)
+            ),
+            on_error=self._task_failed,
+        )
+
+    @staticmethod
+    def _do_accept_device(client: SyncthingApi, device_id: str, name: str) -> None:
+        client.ensure_device(device_id, name)
+        dismiss = getattr(client, "dismiss_pending_device", None)
+        if callable(dismiss):
+            dismiss(device_id)
+
+    def _accept_folder(
+        self,
+        folder_id: str,
+        label: str,
+        devices: tuple[str, ...],
+    ) -> None:
+        dialog = FolderDialog(
+            self._plugin_list,
+            self._peer_store.peers(),
+            None,
+            self,
+            remote_devices=devices,
+            description=tr(
+                "ui.main.share_description",
+                devices=", ".join(devices),
+            ),
+            folder_id=folder_id,
+            initial_label=label,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.folder is None:
+            return
+        self._pending_share = (folder_id, devices)
+        self._start_apply(dialog.folder)
+
+    def dismiss_request(self) -> None:
+        """Отклоняет выбранное устройство или предложение папки."""
+        data = self._selected_request()
+        if data is None:
+            return
+        if data.get("kind") == "device":
+            self._dismiss_device(str(data["device_id"]))
+        elif data.get("kind") == "folder":
+            self._dismiss_folder(
+                str(data["folder_id"]),
+                self._request_devices(data),
+            )
+
+    def _dismiss_device(self, device_id: str) -> None:
+        client = self._client
+        dismiss = getattr(client, "dismiss_pending_device", None)
+        if not callable(dismiss):
+            self._show_status(tr("ui.main.requests_unsupported"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: dismiss(device_id),
+            on_success=lambda _result: self._request_done(tr("ui.main.request_dismissed")),
+            on_error=self._task_failed,
+        )
+
+    def _dismiss_folder(self, folder_id: str, devices: tuple[str, ...]) -> None:
+        client = self._client
+        dismiss = getattr(client, "dismiss_pending_folder", None)
+        if not callable(dismiss):
+            self._show_status(tr("ui.main.requests_unsupported"), error=True)
+            return
+        self._set_busy(True)
+
+        def run() -> None:
+            for device in devices:
+                dismiss(folder_id, device)
+
+        self._runner.run(
+            run,
+            on_success=lambda _result: self._request_done(tr("ui.main.request_dismissed")),
+            on_error=self._task_failed,
+        )
+
+    def _request_done(self, message: str) -> None:
+        self._set_busy(False)
+        self._show_status(message)
+        self.refresh_statuses()
+
+    def _dismiss_share_offers(self, folder_id: str, devices: tuple[str, ...]) -> None:
+        """Убирает предложения папки после успешного принятия."""
+        client = self._client
+
+        def run() -> None:
+            dismiss = getattr(client, "dismiss_pending_folder", None)
+            if not callable(dismiss):
+                return
+            for device in devices:
+                dismiss(folder_id, device)
+
+        self._runner.run(
+            run,
+            on_success=lambda _result: self.refresh_statuses(),
+            on_error=lambda message: logger.warning(
+                "Не удалось убрать предложение папки: %s", message
+            ),
+        )
 
     def _trusted_peers(self) -> list[Peer]:
         return [peer for peer in self._peer_store.peers() if peer.status is PeerStatus.TRUSTED]
@@ -1860,6 +2181,10 @@ class MainWindow(QMainWindow):
             if row >= 0:
                 self.table.selectRow(row)
             self._show_status(tr("ui.main.folder_saved", label=folder.label))
+            pending = self._pending_share
+            if pending is not None and pending[0] == folder.folder_id:
+                self._pending_share = None
+                self._dismiss_share_offers(pending[0], pending[1])
         self.refresh_statuses()
 
     def _folder_removed(self, result: object) -> None:
@@ -2082,9 +2407,7 @@ class MainWindow(QMainWindow):
     def refresh_statuses(self) -> None:
         """Запрашивает состояние папок у Syncthing в фоне."""
         if self._status_task:
-            return
-        if not self._config.folders:
-            self._set_connection("unknown")
+            self._status_refresh_pending = True
             return
         client = self._client
         folders = tuple(self._config.folders)
@@ -2103,7 +2426,9 @@ class MainWindow(QMainWindow):
     ) -> _StatusSnapshot:
         statuses: dict[str, tuple[str, str, str]] = {}
         details: dict[str, FolderStatus] = {}
+        needs: dict[str, FolderNeed] = {}
         first_error: str | None = None
+        fetch_need = getattr(client, "folder_need", None)
         for folder in folders:
             try:
                 status = client.folder_status(folder.folder_id)
@@ -2134,14 +2459,57 @@ class MainWindow(QMainWindow):
                 tooltip = f"{tooltip}\n{extra}"
             statuses[folder.folder_id] = (text, tooltip, str(state))
             details[folder.folder_id] = status
+            if callable(fetch_need):
+                try:
+                    needs[folder.folder_id] = fetch_need(folder.folder_id)
+                except SyncEngineError as exc:
+                    logger.debug("Не удалось прочитать очередь файлов: %s", exc)
 
         connections: dict[str, bool] | None = None
-        try:
-            connections = client.connections()
-        except SyncEngineError as exc:
-            if first_error is None:
-                first_error = str(exc)
-        return _StatusSnapshot(statuses, details, connections, first_error)
+        device_stats: ConnectionStats | None = None
+        fetch_stats = getattr(client, "connection_stats", None)
+        if callable(fetch_stats):
+            try:
+                device_stats = fetch_stats()
+                connections = {
+                    device_id: info.connected for device_id, info in device_stats.devices.items()
+                }
+            except SyncEngineError as exc:
+                if first_error is None:
+                    first_error = str(exc)
+        if connections is None:
+            try:
+                connections = client.connections()
+            except SyncEngineError as exc:
+                if first_error is None:
+                    first_error = str(exc)
+
+        pending_devices: tuple[PendingDevice, ...] = ()
+        fetch_devices = getattr(client, "pending_devices", None)
+        if callable(fetch_devices):
+            try:
+                pending_devices = tuple(fetch_devices())
+            except SyncEngineError as exc:
+                logger.debug("Не удалось прочитать ожидающие устройства: %s", exc)
+
+        pending_folders: tuple[PendingFolder, ...] = ()
+        fetch_folders = getattr(client, "pending_folders", None)
+        if callable(fetch_folders):
+            try:
+                pending_folders = tuple(fetch_folders())
+            except SyncEngineError as exc:
+                logger.debug("Не удалось прочитать предложенные папки: %s", exc)
+
+        return _StatusSnapshot(
+            statuses,
+            details,
+            connections,
+            first_error,
+            device_stats,
+            needs,
+            pending_devices,
+            pending_folders,
+        )
 
     def _statuses_ready(self, result: object, generation: int) -> None:
         if generation != self._status_generation:
@@ -2153,6 +2521,18 @@ class MainWindow(QMainWindow):
         self._status_cache = dict(result.statuses)
         self._status_details = dict(result.details)
         self._peer_connections = result.connections
+        self._device_stats = result.device_stats
+        self._folder_needs = dict(result.needs)
+        self._pending_devices = result.pending_devices
+        self._pending_folders = result.pending_folders
+        if result.device_stats is not None:
+            self._update_speeds(result.device_stats)
+            if result.device_stats.devices:
+                self._paused = all(info.paused for info in result.device_stats.devices.values())
+        else:
+            self._speed_in = None
+            self._speed_out = None
+            self._traffic = None
         self._last_status_at = datetime.now().strftime("%H:%M:%S")
         self._sync_active = self._any_syncing()
         error = result.error
@@ -2166,21 +2546,56 @@ class MainWindow(QMainWindow):
             self._last_status_error = None
             self._set_connection("online")
         self.refresh_folders(preserve_details=True)
+        self._refresh_requests()
+        self._update_activity()
         if not error:
             self._notify_sync_transition(was_syncing)
+        self._run_pending_status_refresh()
+
+    def _update_speeds(self, stats: ConnectionStats) -> None:
+        """Считает скорость по приросту счётчиков между опросами."""
+        now = time.monotonic()
+        total_in = stats.total_in_bytes
+        total_out = stats.total_out_bytes
+        previous = self._traffic
+        if previous is not None:
+            prev_in, prev_out, prev_at = previous
+            elapsed = now - prev_at
+            if elapsed > 0:
+                if total_in >= prev_in:
+                    self._speed_in = (total_in - prev_in) / elapsed
+                if total_out >= prev_out:
+                    self._speed_out = (total_out - prev_out) / elapsed
+        self._traffic = (total_in, total_out, now)
 
     def _statuses_failed(self, message: str, generation: int) -> None:
         if generation != self._status_generation:
             return
         self._status_task = False
         self._peer_connections = None
+        self._device_stats = None
+        self._folder_needs = {}
+        self._pending_devices = ()
+        self._pending_folders = ()
+        self._speed_in = None
+        self._speed_out = None
+        self._traffic = None
         self._sync_active = False
         self._set_connection("offline")
         if message != self._last_status_error:
             self._last_status_error = message
             self._notify_error(message)
         self._show_status(message, error=True)
+        self._refresh_requests()
+        self._update_activity()
         self._update_sync_overview()
+        self._run_pending_status_refresh()
+
+    def _run_pending_status_refresh(self) -> None:
+        """Повторяет опрос, если он был запрошен во время прошлого опроса."""
+        if self._status_refresh_pending:
+            self._status_refresh_pending = False
+            self.refresh_statuses()
 
     def _any_syncing(self) -> bool:
         """Идёт ли сейчас передача хотя бы в одной папке."""
@@ -2217,6 +2632,87 @@ class MainWindow(QMainWindow):
         self.connection_label.style().unpolish(self.connection_label)
         self.connection_label.style().polish(self.connection_label)
         self._update_sync_overview()
+
+    # --- пауза и подробности обмена --------------------------------------------
+
+    def toggle_global_pause(self) -> None:
+        """Ставит на паузу или возобновляет весь обмен."""
+        paused = not self._paused
+        client = self._client
+        action = getattr(client, "pause_device" if paused else "resume_device", None)
+        if not callable(action):
+            self._show_status(tr("ui.main.pause_unsupported"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            action,
+            on_success=lambda _result: self._pause_done(paused),
+            on_error=self._task_failed,
+        )
+
+    def _pause_done(self, paused: bool) -> None:
+        self._set_busy(False)
+        self._paused = paused
+        self._show_status(tr("ui.main.paused") if paused else tr("ui.main.resumed"))
+        self._update_activity()
+        self.refresh_statuses()
+
+    def set_folder_paused(self, folder_id: str, paused: bool) -> None:
+        """Ставит на паузу одну папку или снова включает её."""
+        folder = self._config.get_folder(folder_id)
+        if folder is None:
+            return
+        client = self._client
+        if not callable(getattr(client, "set_folder_paused", None)):
+            self._show_status(tr("ui.main.pause_unsupported"), error=True)
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._apply_folder_pause(client, folder, paused),
+            on_success=self._folder_pause_done,
+            on_error=self._task_failed,
+        )
+
+    def _apply_folder_pause(
+        self,
+        client: SyncthingApi,
+        folder: FolderConfig,
+        paused: bool,
+    ) -> FolderConfig:
+        setter = getattr(client, "set_folder_paused", None)
+        if not callable(setter):
+            raise SyncEngineError(tr("error.sync.folder_pause_unsupported"))
+        setter(folder.folder_id, paused)
+        updated = replace(folder, paused=paused)
+        self._config.upsert_folder(updated)
+        save_config(self._config, self._config_path)
+        return updated
+
+    def _folder_pause_done(self, result: object) -> None:
+        self._set_busy(False)
+        if isinstance(result, FolderConfig):
+            key = "ui.main.folder_paused" if result.paused else "ui.main.folder_resumed"
+            self._show_status(tr(key, label=result.label))
+        self.refresh_folders()
+        self.refresh_statuses()
+
+    def _update_activity(self) -> None:
+        """Передаёт панели синхронизации последний снимок состояния."""
+        if not hasattr(self, "activity_panel"):
+            return
+        connections: dict[str, DeviceConnection] | None = None
+        if self._device_stats is not None:
+            connections = dict(self._device_stats.devices)
+        self.activity_panel.set_data(
+            folders=self._config.folders,
+            statuses=self._status_details,
+            needs=self._folder_needs,
+            connections=connections,
+            speed_in=self._speed_in,
+            speed_out=self._speed_out,
+            paused=self._paused,
+            updated_at=self._last_status_at or "—",
+        )
 
     # --- прочие окна -----------------------------------------------------------
 
@@ -2269,10 +2765,19 @@ class MainWindow(QMainWindow):
         self._status_cache.clear()
         self._status_details.clear()
         self._peer_connections = None
+        self._device_stats = None
+        self._folder_needs.clear()
+        self._pending_devices = ()
+        self._pending_folders = ()
+        self._speed_in = None
+        self._speed_out = None
+        self._traffic = None
+        self._pending_share = None
         self._last_status_at = None
         self._sync_active = False
         self._status_generation += 1
         self._status_task = False
+        self._status_refresh_pending = False
 
         self._build_ui()
         self.setWindowTitle(tr("ui.main.title"))
@@ -2358,6 +2863,7 @@ class MainWindow(QMainWindow):
             self.notifications.show_notification(
                 tr("ui.main.plugin_failed", source=failure.source),
                 failure.message,
+                severity="error",
             )
         self._refresh_plugins_page()
 
@@ -2469,6 +2975,7 @@ class MainWindow(QMainWindow):
             and self.actions_list.currentItem() is not None
         )
         self._update_plugin_buttons()
+        self._update_requests_buttons()
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -2480,12 +2987,21 @@ class MainWindow(QMainWindow):
         self.status_label.setStyleSheet(f"color: {color};" if color else "")
 
     def _notify_error(self, message: str) -> None:
-        self.notifications.show_notification(tr("ui.common.error"), message)
+        self.notifications.show_notification(
+            tr("ui.common.error"),
+            message,
+            severity="error",
+        )
 
     def _task_failed(self, message: str) -> None:
         self._set_busy(False)
         self._show_status(message, error=True)
         self._notify_error(message)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """Переставляет уведомления при изменении размера окна."""
+        super().resizeEvent(event)
+        self._place_notifications()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Сохраняет геометрию и снимает обработчик журнала."""

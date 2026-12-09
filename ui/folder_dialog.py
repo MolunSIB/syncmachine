@@ -109,10 +109,17 @@ class FolderDialog(QDialog):
         peers: Sequence[Peer] = (),
         folder: FolderConfig | None = None,
         parent: QWidget | None = None,
+        *,
+        remote_devices: Sequence[str] = (),
+        description: str = "",
+        folder_id: str | None = None,
+        initial_label: str = "",
     ) -> None:
         super().__init__(parent)
         self._plugins = {plugin.plugin_id: plugin for plugin in plugins}
         self._folder = folder
+        self._remote_devices = tuple(remote_devices)
+        self._folder_id = folder_id
         self.folder: FolderConfig | None = None
         self._settings_cache: dict[str, dict[str, Any]] = {}
         if folder is not None:
@@ -127,7 +134,10 @@ class FolderDialog(QDialog):
         )
         self.setMinimumSize(620, 560)
 
-        self.label_edit = QLineEdit(folder.label if folder is not None else "", self)
+        self.label_edit = QLineEdit(
+            folder.label if folder is not None else initial_label,
+            self,
+        )
         self.path_edit = QLineEdit(folder.path if folder is not None else "", self)
         self.path_edit.setPlaceholderText(tr("ui.folder.path_placeholder"))
         self.path_browse = QPushButton(tr("ui.common.browse"), self)
@@ -148,6 +158,16 @@ class FolderDialog(QDialog):
         mode_hint = QLabel(tr("ui.folder.mode_hint"), self)
         mode_hint.setWordWrap(True)
         mode_hint.setObjectName("hint")
+
+        current_paused = folder.paused if folder is not None else False
+        self.paused_check = QCheckBox(tr("ui.folder.paused"), self)
+        self.paused_check.setChecked(current_paused)
+        self.paused_check.setToolTip(tr("ui.folder.paused_hint"))
+
+        self.description_label = QLabel(description, self)
+        self.description_label.setObjectName("hint")
+        self.description_label.setWordWrap(True)
+        self.description_label.setVisible(bool(description))
 
         current_versioning = folder.versioning if folder is not None else VersioningConfig()
         self.versioning_mode_combo = QComboBox(self)
@@ -215,6 +235,7 @@ class FolderDialog(QDialog):
         form.addRow(tr("ui.folder.path"), path_row)
         form.addRow(tr("ui.folder.mode"), self.mode_combo)
         form.addRow(mode_hint)
+        form.addRow(self.paused_check)
 
         self.peers_list = QListWidget(self)
         self.peers_list.setMaximumHeight(120)
@@ -256,6 +277,7 @@ class FolderDialog(QDialog):
         buttons.addWidget(self.cancel_button)
 
         layout = QVBoxLayout(self)
+        layout.addWidget(self.description_label)
         layout.addLayout(form)
         layout.addWidget(versioning_group)
         layout.addWidget(peers_group)
@@ -297,7 +319,11 @@ class FolderDialog(QDialog):
             settings[plugin_id] = values
 
         folder = FolderConfig(
-            folder_id=self._folder.folder_id if self._folder is not None else new_folder_id(),
+            folder_id=(
+                self._folder.folder_id
+                if self._folder is not None
+                else (self._folder_id or new_folder_id())
+            ),
             label=self.label_edit.text().strip(),
             path=self.path_edit.text().strip(),
             peers=tuple(self._selected_peer_logins()),
@@ -309,6 +335,12 @@ class FolderDialog(QDialog):
                 keep=self.versioning_keep_spin.value(),
                 max_age_days=self.versioning_max_age_spin.value(),
                 cleanup_interval_hours=self.versioning_cleanup_spin.value(),
+            ),
+            paused=self.paused_check.isChecked(),
+            remote_devices=(
+                self._remote_devices
+                if self._remote_devices
+                else (self._folder.remote_devices if self._folder is not None else ())
             ),
         )
         folder.validate()

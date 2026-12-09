@@ -155,7 +155,11 @@ class VersioningConfig:
         return config
 
 
-_FOLDER_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+_MANAGED_FOLDER_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+# Syncthing допускает произвольные идентификаторы папок (например,
+# ``cpkn4-57ysy``), поэтому принятая извне папка сохраняет свой id.
+_FOLDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_DEVICE_ID_COMPACT_PATTERN = re.compile(r"^[A-Z2-7]{56}$")
 _PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 _LOCALE_PATTERN = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$")
 _THEME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
@@ -221,6 +225,8 @@ class FolderConfig:
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     mode: FolderMode = FolderMode.SEND_RECEIVE
     versioning: VersioningConfig = field(default_factory=VersioningConfig)
+    paused: bool = False
+    remote_devices: tuple[str, ...] = ()
 
     def validate(self) -> None:
         """Проверяет идентификатор, путь, пиров, плагины, режим и версии."""
@@ -237,6 +243,8 @@ class FolderConfig:
         if not isinstance(self.versioning, VersioningConfig):
             raise ConfigError(tr("error.config.versioning_not_object"))
         self.versioning.validate()
+        if not isinstance(self.paused, bool):
+            raise ConfigError(tr("error.config.paused_not_bool", label=self.label))
 
         for login in self.peers:
             if not is_valid_login(login):
@@ -245,6 +253,13 @@ class FolderConfig:
                 )
         if len(set(self.peers)) != len(self.peers):
             raise ConfigError(tr("error.config.peer_duplicate", label=self.label))
+
+        normalized_devices = tuple(
+            _normalize_device_id(item, folder_label=self.label) for item in self.remote_devices
+        )
+        if len(set(normalized_devices)) != len(normalized_devices):
+            raise ConfigError(tr("error.config.device_duplicate", label=self.label))
+        self.remote_devices = normalized_devices
 
         for plugin_id in self.plugins:
             if not _PLUGIN_ID_PATTERN.fullmatch(plugin_id):
@@ -256,6 +271,10 @@ class FolderConfig:
             self.plugin_settings,
             tr("context.folder", label=self.label),
         )
+
+    def is_managed(self) -> bool:
+        """Папка создана SyncMachine, а не принята из Syncthing."""
+        return bool(_MANAGED_FOLDER_ID_PATTERN.fullmatch(self.folder_id))
 
     def path_key(self) -> str:
         """Ключ для сравнения путей без учёта регистра на Windows."""
@@ -272,6 +291,8 @@ class FolderConfig:
             "plugin_settings": self.plugin_settings,
             "mode": FolderMode(self.mode).value,
             "versioning": self.versioning.to_dict(),
+            "paused": self.paused,
+            "remote_devices": list(self.remote_devices),
         }
 
     @classmethod
@@ -280,6 +301,9 @@ class FolderConfig:
             raise ConfigError(tr("error.config.folder_record_corrupt"))
 
         folder_context = tr("context.folder_generic")
+        paused = data.get("paused", False)
+        if not isinstance(paused, bool):
+            raise ConfigError(tr("error.config.paused_not_bool", label=str(data.get("label", ""))))
         folder = cls(
             folder_id=_require_str(data, "folder_id", folder_context),
             label=_require_str(data, "label", folder_context),
@@ -289,6 +313,8 @@ class FolderConfig:
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             mode=_optional_folder_mode(data),
             versioning=_optional_versioning(data),
+            paused=paused,
+            remote_devices=tuple(_optional_str_list(data, "remote_devices", folder_context)),
         )
         folder.validate()
         return folder
@@ -556,6 +582,14 @@ def _optional_folder_mode(data: Mapping[str, object]) -> FolderMode:
         return FolderMode(value)
     except ValueError as exc:
         raise ConfigError(tr("error.config.folder_mode_invalid", mode=value)) from exc
+
+
+def _normalize_device_id(value: str, *, folder_label: str) -> str:
+    """Приводит Syncthing device ID к каноническому виду с дефисами."""
+    compact = value.strip().replace("-", "").replace(" ", "").upper()
+    if not _DEVICE_ID_COMPACT_PATTERN.fullmatch(compact):
+        raise ConfigError(tr("error.config.device_id_invalid", device_id=value, label=folder_label))
+    return "-".join(compact[index : index + 7] for index in range(0, 56, 7))
 
 
 def _optional_versioning(data: Mapping[str, object]) -> VersioningConfig:
