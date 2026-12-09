@@ -6,16 +6,21 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.7** — the Windows `.exe` is ready; the Linux build is
+> Status: **version 0.1.8** — the Windows `.exe` is ready; the Linux build is
 > not published in this release, but the build tools are preserved. Notifications
 > appear as compact toasts over the window without moving the layout. The Sync
 > page shows speed, progress and current files, and synchronization can be paused
 > globally or per folder. The Peers page accepts incoming device and folder
-> invitations and lets you set nicknames. The first-run wizard chooses
-> directories and how Syncthing is installed, and the application starts and
-> stops managed Syncthing by itself. Folders have local “two-way”, “send only”
-> and “receive only” modes, file versioning, version history with restore, and
-> conflict copy resolution provided by Syncthing.
+> invitations, shows which peer added you and lets you answer with trust right
+> away. Peer nicknames are visible in the folder list and in Sync panel tooltips,
+> while the log adds folder names and peer names next to their IDs. The data
+> directory can be chosen in settings or switched to portable mode next to the
+> program; missing files and managed Syncthing are restored automatically at
+> startup. The first-run wizard chooses directories and how Syncthing is
+> installed, and the application starts and stops managed Syncthing by itself.
+> Folders have local “two-way”, “send only” and “receive only” modes, file
+> versioning, version history with restore, and conflict copy resolution
+> provided by Syncthing.
 
 ## Contents
 
@@ -83,7 +88,10 @@ is connected.
 ![Peers page with trust management](docs/screenshots/peers.png)
 
 If the other computer sends a request first, it appears with the status
-“Waiting for a decision”. Click “Trust” or “Reject”.
+“Waiting for a decision” and shows the peer name and login if you already added
+it by code. “Trust” adds the device to Syncthing and grants trust immediately.
+“Reject” declines the request, while “Revoke trust” removes already granted
+trust and returns the peer to pending. Button tooltips explain the difference.
 
 ### 5. Watch the exchange
 
@@ -104,9 +112,13 @@ settings.
 ### 6. Settings in one place
 
 All settings open from the “Settings” button on the left and appear in the
-right drawer. There you can change the language, theme, `_syncmeta` directory,
-Syncthing parameters, plugins and notifications. There is no separate settings
-window anymore.
+right drawer; pressing the button again closes it. There you can change the
+language, theme, `_syncmeta` directory, data directory, portable mode,
+Syncthing parameters, plugins and notifications. When changing the data
+directory you can copy the current data, and the new path takes effect after a
+restart. In portable mode data lives in the `SyncMachineData` folder next to
+the program and paths are stored relative, so the folder can move between
+computers.
 
 ![Settings drawer](docs/screenshots/settings.png)
 
@@ -179,6 +191,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 20 | Syncthing 2.x compatibility (`0.1.5`) | done |
 | 21 | Sync overview, peer management on the Peers page, single settings entry (`0.1.6`) | done |
 | 22 | Compact notifications, stable tables, pause and sync details, incoming invitations (`0.1.7`) | done |
+| 23 | Data directory and portable mode, file and Syncthing recovery, peer names in the log, trust reply to requests (`0.1.8`) | done |
 
 ## How Syncthing works
 

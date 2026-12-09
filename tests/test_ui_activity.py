@@ -64,6 +64,7 @@ def test_activity_shows_speed_progress_and_files(
         speed_out=512.0,
         paused=False,
         updated_at="12:00:00",
+        peer_names={DEVICE: "Друг"},
     )
 
     assert panel.folders_table.rowCount() == 1
@@ -77,6 +78,7 @@ def test_activity_shows_speed_progress_and_files(
     )
     assert "12:00:00" in panel.updated_label.text()
     assert panel.peers_label.text() == tr("ui.activity.peers", online=1, total=1)
+    assert panel.peers_label.toolTip() == tr("ui.activity.peers_tooltip", names="Друг")
 
 
 def test_activity_folder_pause_button_emits_request(

@@ -41,6 +41,11 @@ _STATE_KEYS = {
 _MAX_FILES = 120
 
 
+def _device_key(device_id: str) -> str:
+    """Приводит device ID к виду без разделителей для сравнения."""
+    return device_id.strip().replace("-", "").replace(" ", "").upper()
+
+
 class SyncActivityPanel(QWidget):
     """Сводка обмена, таблица папок и очередь передаваемых файлов."""
 
@@ -151,6 +156,7 @@ class SyncActivityPanel(QWidget):
         speed_out: float | None,
         paused: bool,
         updated_at: str,
+        peer_names: Mapping[str, str] | None = None,
     ) -> None:
         """Обновляет все значения панели одним снимком."""
         self._paused = paused
@@ -175,8 +181,13 @@ class SyncActivityPanel(QWidget):
             total = len(connections)
             online = sum(1 for item in connections.values() if item.connected)
             self.peers_label.setText(tr("ui.activity.peers", online=online, total=total))
+            names = self._peer_names(connections, peer_names)
+            self.peers_label.setToolTip(
+                tr("ui.activity.peers_tooltip", names=", ".join(names)) if names else ""
+            )
             self.peers_label.setVisible(True)
         else:
+            self.peers_label.setToolTip("")
             self.peers_label.setVisible(False)
 
         active = 0
@@ -205,6 +216,21 @@ class SyncActivityPanel(QWidget):
         self._fill_folders(rows)
         self._fill_files(folders, needs)
         self.updated_label.setText(tr("ui.activity.updated", time=updated_at))
+
+    @staticmethod
+    def _peer_names(
+        connections: Mapping[str, DeviceConnection],
+        names: Mapping[str, str] | None,
+    ) -> list[str]:
+        """Собирает понятные имена пиров для подсказки к счётчику сети."""
+        if not names:
+            return []
+        result: list[str] = []
+        for device_id in connections:
+            name = names.get(device_id) or names.get(_device_key(device_id))
+            if name:
+                result.append(name)
+        return result
 
     def _fill_folders(self, rows: Sequence[tuple[FolderConfig, FolderStatus | None]]) -> None:
         self.folders_table.setRowCount(len(rows))

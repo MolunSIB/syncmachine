@@ -21,7 +21,7 @@ from core.config import (
     SyncthingConfig,
     load_config,
 )
-from core.i18n import get_locale
+from core.i18n import get_locale, tr
 from core.identity import Identity, generate_identity
 from core.peer_store import Peer, PeerStatus, PeerStore
 from core.plugin_base import Action, Check, CheckResult, FieldSpec, FolderPlugin, PluginContext
@@ -731,7 +731,7 @@ def test_peers_page_manages_trust(
     env.window.show_section("peers")
     panel = env.window.peers_panel
 
-    logins = [panel.table.item(row, 0).text() for row in range(panel.table.rowCount())]
+    logins = [panel.table.item(row, 1).text() for row in range(panel.table.rowCount())]
     row = logins.index(env.pending.login)
     panel.table.selectRow(row)
 
@@ -764,14 +764,14 @@ def test_peers_page_shows_network_state(
         timeout=5000,
     )
     panel = env.window.peers_panel
-    logins = [panel.table.item(row, 0).text() for row in range(panel.table.rowCount())]
+    logins = [panel.table.item(row, 1).text() for row in range(panel.table.rowCount())]
     row = logins.index(env.trusted.login)
 
     qtbot.waitUntil(
-        lambda: panel.table.item(row, 4).text() == "в сети",
+        lambda: panel.table.item(row, 5).text() == "в сети",
         timeout=5000,
     )
-    assert panel.table.item(row, 4).text() == "в сети"
+    assert panel.table.item(row, 5).text() == "в сети"
 
 
 def test_sync_overview_guides_without_folders(
@@ -1352,3 +1352,72 @@ def test_incoming_folder_opens_configure_dialog(
     assert captured["folder_id"] == "cpkn4-57ysy"
     assert captured["initial_label"] == "Мир"
     assert captured["remote_devices"] == (DEVICE_B,)
+
+
+def test_log_decorates_folder_and_peer_ids(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Журнал показывает названия папок и имена пиров рядом с их ID."""
+    folder = make_folder(tmp_path)
+    env = make_env(qtbot, tmp_path, folder=folder)
+
+    env.window._append_log(  # type: ignore[attr-defined]
+        f"folder {folder.folder_id} device {DEVICE_A} login {env.trusted.login}"
+    )
+
+    text = env.window.log_view.toPlainText()
+    assert f"{folder.label} ({folder.folder_id})" in text
+    assert f"PC-A ({DEVICE_A})" in text
+    assert f"PC-A ({env.trusted.login})" in text
+
+
+def test_settings_button_toggles_drawer(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Повторное нажатие «Настройки» закрывает панель."""
+    env = make_env(qtbot, tmp_path)
+
+    env.window.nav_settings.click()
+    assert env.window.drawer.is_open
+
+    env.window.nav_settings.click()
+    qtbot.waitUntil(lambda: not env.window.drawer.is_open, timeout=2000)
+    assert env.window.drawer.isHidden() or not env.window.drawer.is_open
+
+
+def test_pending_device_of_known_peer_can_be_trusted(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Запрос известного пира показывает имя и выдаёт доверие при принятии."""
+    env = make_env(qtbot, tmp_path)
+    env.client.pending_devices_data[DEVICE_B] = PendingDevice(
+        device_id=DEVICE_B,
+        name="PC-B",
+        address="10.0.0.3:22000",
+        seen_at="2026-01-01T00:00:00Z",
+    )
+
+    env.window.refresh_statuses()
+    qtbot.waitUntil(lambda: env.window.requests_list.count() == 1, timeout=5000)
+    item = env.window.requests_list.item(0)
+    assert env.pending.hostname in item.text()
+    assert env.pending.login in item.text()
+    env.window.requests_list.setCurrentRow(0)
+    assert env.window.request_accept_button.text() == tr("ui.main.request_accept_trust")
+
+    env.window.accept_request()
+
+    qtbot.waitUntil(
+        lambda: (
+            DEVICE_B in env.client.devices
+            and env.store.get(env.pending.login) is not None
+            and env.store.get(env.pending.login).status is PeerStatus.TRUSTED
+        ),
+        timeout=5000,
+    )

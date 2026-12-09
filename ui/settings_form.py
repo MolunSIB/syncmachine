@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import paths
+from core.bootstrap import BootstrapConfig, portable_data_dir
 from core.config import DEFAULT_THEME, AppConfig, SyncthingConfig
 from core.errors import SyncMachineError
 from core.i18n import available_locales, get_locale, locale_name, tr
@@ -69,12 +70,17 @@ class SettingsForm(QWidget):
         parent: QWidget | None = None,
         *,
         client_factory: ClientFactory = SyncthingClient,
+        bootstrap_config: BootstrapConfig | None = None,
     ) -> None:
         super().__init__(parent)
         self._config = config
         self._client_factory = client_factory
         self._runner = TaskRunner(self)
         self._accent = normalize_accent(config.accent)
+        self._bootstrap = bootstrap_config
+        self._custom_data_text = (
+            str(bootstrap_config.data_path) if bootstrap_config is not None else ""
+        )
 
         self.tabs = QTabWidget(self)
         self.tabs.addTab(self._build_general(config, plugins), tr("ui.settings.general"))
@@ -138,6 +144,26 @@ class SettingsForm(QWidget):
         hint.setWordWrap(True)
         hint.setObjectName("hint")
 
+        self.data_dir_edit = QLineEdit(page)
+        self.data_dir_edit.setReadOnly(True)
+        self.data_browse_button = QPushButton(tr("ui.common.browse"), page)
+        self.data_browse_button.clicked.connect(self._browse_data_dir)
+        data_row = QWidget(page)
+        data_layout = QHBoxLayout(data_row)
+        data_layout.setContentsMargins(0, 0, 0, 0)
+        data_layout.addWidget(self.data_dir_edit)
+        data_layout.addWidget(self.data_browse_button)
+
+        self.portable_check = QCheckBox(tr("ui.settings.portable"), page)
+        self.portable_check.toggled.connect(self._on_portable_toggled)
+        self.copy_data_check = QCheckBox(tr("ui.settings.copy_data"), page)
+        self.copy_data_check.setChecked(True)
+        self.data_hint = QLabel(tr("ui.settings.data_hint"), page)
+        self.data_hint.setWordWrap(True)
+        self.data_hint.setObjectName("hint")
+        if self._bootstrap is not None:
+            self.set_data_location(self._bootstrap)
+
         self.unsigned_check = QCheckBox(tr("ui.settings.allow_unsigned"), page)
         self.unsigned_check.setChecked(config.allow_unsigned_plugins)
         unsigned_hint = QLabel(tr("ui.settings.allow_unsigned_hint"), page)
@@ -153,6 +179,11 @@ class SettingsForm(QWidget):
 
         form.addRow(tr("ui.settings.language"), self.language_combo)
         form.addRow(tr("ui.settings.syncmeta_dir"), syncmeta_row)
+        if self._bootstrap is not None:
+            form.addRow(tr("ui.settings.data_dir"), data_row)
+            form.addRow(self.portable_check)
+            form.addRow(self.copy_data_check)
+            form.addRow(self.data_hint)
         form.addRow(tr("ui.settings.plugins"), self.plugin_list)
         form.addRow(self.unsigned_check)
         form.addRow(unsigned_hint)
@@ -240,6 +271,62 @@ class SettingsForm(QWidget):
         form.addRow(tr("ui.settings.public_key"), self.public_key_edit)
         form.addRow(hint)
         return page
+
+    # --- расположение данных ---------------------------------------------------
+
+    def set_data_location(self, config: BootstrapConfig) -> None:
+        """Показывает текущий каталог данных и режим переносимости."""
+        self._bootstrap = config
+        self._custom_data_text = str(config.data_path)
+        self.portable_check.blockSignals(True)
+        self.portable_check.setChecked(config.is_portable)
+        self.portable_check.blockSignals(False)
+        if config.is_portable:
+            self.data_dir_edit.setText(str(portable_data_dir()))
+            self.data_dir_edit.setReadOnly(True)
+            self.data_browse_button.setEnabled(False)
+        else:
+            self.data_dir_edit.setText(str(config.data_path))
+            self.data_dir_edit.setReadOnly(False)
+            self.data_browse_button.setEnabled(True)
+
+    def data_location(self) -> tuple[Path, bool] | None:
+        """Выбранный каталог данных и признак переносимого режима."""
+        if self._bootstrap is None:
+            return None
+        text = self.data_dir_edit.text().strip()
+        return Path(text).expanduser(), self.portable_check.isChecked()
+
+    def copy_current_data(self) -> bool:
+        """Нужно ли скопировать данные в новый каталог."""
+        return self.copy_data_check.isChecked()
+
+    def _on_portable_toggled(self, checked: bool) -> None:
+        if checked:
+            current = self.data_dir_edit.text().strip()
+            if current:
+                self._custom_data_text = current
+            self.data_dir_edit.setText(str(portable_data_dir()))
+            self.data_dir_edit.setReadOnly(True)
+            self.data_browse_button.setEnabled(False)
+            return
+        restored = self._custom_data_text or str(paths.app_home())
+        if Path(restored).expanduser().resolve() == portable_data_dir().resolve():
+            restored = str(paths.app_home())
+        self.data_dir_edit.setText(restored)
+        self.data_dir_edit.setReadOnly(False)
+        self.data_browse_button.setEnabled(True)
+
+    def _browse_data_dir(self) -> None:
+        start = self.data_dir_edit.text().strip() or str(paths.app_home())
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            tr("ui.settings.data_dir"),
+            start,
+        )
+        if directory:
+            self._custom_data_text = directory
+            self.data_dir_edit.setText(directory)
 
     # --- значения --------------------------------------------------------------
 

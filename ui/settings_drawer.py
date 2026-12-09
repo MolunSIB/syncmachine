@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.bootstrap import BootstrapConfig, relocate_data
 from core.config import AppConfig, save_config
 from core.errors import SyncMachineError
 from core.i18n import set_locale, tr
@@ -39,6 +40,7 @@ class SettingsDrawer(QFrame):
     """Правая панель настроек с плавным появлением."""
 
     saved = Signal(object)
+    relocated = Signal(object)
     closed = Signal()
 
     def __init__(
@@ -50,11 +52,13 @@ class SettingsDrawer(QFrame):
         *,
         client_factory: ClientFactory = SyncthingClient,
         config_path: Path | None = None,
+        bootstrap_config: BootstrapConfig | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("settingsDrawer")
         self._config = config
         self._config_path = config_path
+        self._bootstrap = bootstrap_config
         self._target_width = _MAX_WIDTH
         self._open = False
         self.setMaximumWidth(0)
@@ -74,6 +78,7 @@ class SettingsDrawer(QFrame):
             identity,
             self,
             client_factory=client_factory,
+            bootstrap_config=bootstrap_config,
         )
         self.save_button = QPushButton(tr("ui.common.save"), self)
         self.save_button.setObjectName("primary")
@@ -149,11 +154,47 @@ class SettingsDrawer(QFrame):
                 self.form.show_status(str(exc), error=True)
                 return
 
+        relocated = self._relocate_if_needed(config)
+        if relocated is False:
+            return
+
         self._config = config
         # Закрываемся до сигнала: главное окно может пересобрать интерфейс
         # при смене языка и удалить эту панель.
         self.close_drawer()
         self.saved.emit(config)
+
+    def _relocate_if_needed(self, config: AppConfig) -> bool | None:
+        """Переносит данные, если пользователь выбрал другой каталог.
+
+        ``None`` означает, что каталог не менялся; ``False`` — ошибку,
+        после которой панель остаётся открытой.
+        """
+        location = self.form.data_location()
+        if location is None or self._bootstrap is None:
+            return None
+        target, portable = location
+        current = self._bootstrap.data_path.resolve()
+        if portable == self._bootstrap.is_portable and (
+            portable or target.expanduser().resolve() == current
+        ):
+            return None
+        try:
+            new_bootstrap, _path = relocate_data(
+                self._bootstrap,
+                target,
+                portable=portable,
+                copy=self.form.copy_current_data(),
+            )
+            save_config(config, new_bootstrap.data_path / "config.json")
+        except SyncMachineError as exc:
+            self.form.show_status(str(exc), error=True)
+            return False
+        self._bootstrap = new_bootstrap
+        self._config_path = new_bootstrap.data_path / "config.json"
+        self.form.set_data_location(new_bootstrap)
+        self.relocated.emit(new_bootstrap.data_path)
+        return True
 
     def _animate(self, start: int, end: int) -> None:
         self._animation.stop()

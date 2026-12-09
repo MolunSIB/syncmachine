@@ -264,7 +264,9 @@ def test_main_creates_application(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     monkeypatch.setattr(
         main_module,
         "run",
-        lambda app, syncthing_manager=None: calls.append((app, syncthing_manager)) or 7,
+        lambda app, syncthing_manager=None, bootstrap_config=None: (
+            calls.append((app, syncthing_manager)) or 7
+        ),
     )
 
     assert main_module.main(["--demo"]) == 7
@@ -295,7 +297,11 @@ def test_main_allows_portable_mode(
     monkeypatch.setenv(main_module.paths.HOME_ENV_VAR, "portable")
     monkeypatch.setattr(main_module, "QApplication", FakeApplication)
     monkeypatch.setattr(main_module, "_prepare_bootstrap", lambda app: (None, None))
-    monkeypatch.setattr(main_module, "run", lambda app, syncthing_manager=None: 5)
+    monkeypatch.setattr(
+        main_module,
+        "run",
+        lambda app, syncthing_manager=None, bootstrap_config=None: 5,
+    )
 
     assert main_module.main([]) == 5
 
@@ -345,6 +351,7 @@ def test_prepare_bootstrap_saves_wizard_result(
     saved: list[BootstrapConfig] = []
     applied: list[BootstrapConfig] = []
     monkeypatch.setattr(main_module, "load_bootstrap", lambda: None)
+    monkeypatch.setattr(main_module, "recover_existing_config", lambda: None)
     monkeypatch.setattr(main_module, "run_setup_wizard", lambda: config)
     monkeypatch.setattr(main_module, "save_bootstrap", saved.append)
     monkeypatch.setattr(main_module, "apply_bootstrap", applied.append)
@@ -363,6 +370,7 @@ def test_prepare_bootstrap_returns_none_when_cancelled(
     """Отмена мастера не создаёт менеджер и не пишет указатель."""
     monkeypatch.delenv(main_module.paths.HOME_ENV_VAR, raising=False)
     monkeypatch.setattr(main_module, "load_bootstrap", lambda: None)
+    monkeypatch.setattr(main_module, "recover_existing_config", lambda: None)
     monkeypatch.setattr(main_module, "run_setup_wizard", lambda: None)
     monkeypatch.setattr(
         main_module,

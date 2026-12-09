@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import paths
+from core.bootstrap import BootstrapConfig
 from core.checks import CheckError, CheckOutcome, CheckRegistry
 from core.config import (
     AppConfig,
@@ -237,10 +238,12 @@ class MainWindow(QMainWindow):
         plugin_trust_store: PublisherTrustStore | None = None,
         config_path: Path | None = None,
         syncmeta_root: Path | None = None,
+        bootstrap_config: BootstrapConfig | None = None,
         refresh_interval_ms: int = 15_000,
     ) -> None:
         super().__init__(parent)
         self._config = config
+        self._bootstrap = bootstrap_config
         self._peer_store = peer_store
         self._registry = plugin_registry
         self._trust_store = plugin_trust_store or PublisherTrustStore()
@@ -357,8 +360,10 @@ class MainWindow(QMainWindow):
             central,
             client_factory=self._client_factory,
             config_path=self._config_path,
+            bootstrap_config=self._bootstrap,
         )
         self.drawer.saved.connect(self._settings_saved)
+        self.drawer.relocated.connect(self._data_relocated)
         outer.addWidget(self.drawer)
 
         self.status_label = QLabel("", self)
@@ -890,9 +895,17 @@ class MainWindow(QMainWindow):
         return isinstance(widget, (QLineEdit, QPlainTextEdit))
 
     def open_settings_drawer(self) -> None:
-        """Показывает правую панель настроек."""
+        """Открывает или закрывает правую панель настроек."""
         self.drawer.set_config(self._config)
-        self.drawer.open_drawer()
+        self.drawer.toggle()
+
+    def _data_relocated(self, target: object) -> None:
+        """Сообщает, что новый каталог данных заработает после перезапуска."""
+        self.notifications.show_notification(
+            tr("ui.main.data_relocated_title"),
+            tr("ui.main.data_relocated_message", path=str(target)),
+            severity="warning",
+        )
 
     # --- таблица папок ---------------------------------------------------------
 
@@ -1081,30 +1094,37 @@ class MainWindow(QMainWindow):
         self.requests_list.blockSignals(True)
         self.requests_list.clear()
         for device in self._pending_devices:
-            item = QListWidgetItem(
-                tr(
-                    "ui.main.request_device",
+            peer = self._peer_store.get_by_device_id(device.device_id)
+            if peer is None:
+                text = tr(
+                    "ui.main.request_device_unknown",
                     name=device.display_name,
                     address=device.address or "—",
                 )
-            )
+            else:
+                text = tr(
+                    "ui.main.request_device_known",
+                    name=peer.display_name,
+                    login=peer.login,
+                )
+            item = QListWidgetItem(text)
             item.setData(
                 Qt.ItemDataRole.UserRole,
                 {
                     "kind": "device",
                     "device_id": device.device_id,
-                    "name": device.display_name,
+                    "name": peer.display_name if peer is not None else device.display_name,
+                    "peer_login": peer.login if peer is not None else None,
                 },
             )
             item.setToolTip(device.device_id)
             self.requests_list.addItem(item)
         for folder in self._pending_folders:
+            devices = ", ".join(
+                self._peer_name_for_device(device_id) for device_id in folder.offerer_ids
+            )
             item = QListWidgetItem(
-                tr(
-                    "ui.main.request_folder",
-                    label=folder.label,
-                    devices=", ".join(folder.offerer_ids),
-                )
+                tr("ui.main.request_folder", label=folder.label, devices=devices)
             )
             item.setData(
                 Qt.ItemDataRole.UserRole,
@@ -1140,10 +1160,32 @@ class MainWindow(QMainWindow):
     def _update_requests_buttons(self) -> None:
         if not hasattr(self, "request_accept_button"):
             return
-        enabled = not self._busy and self._selected_request() is not None
+        data = self._selected_request()
+        enabled = not self._busy and data is not None
         self.request_accept_button.setEnabled(enabled)
         self.request_dismiss_button.setEnabled(enabled)
         self.requests_refresh_button.setEnabled(not self._busy)
+        kind = data.get("kind") if data is not None else None
+        peer_login = data.get("peer_login") if data is not None else None
+        if kind == "device":
+            if isinstance(peer_login, str) and peer_login:
+                self.request_accept_button.setText(tr("ui.main.request_accept_trust"))
+                self.request_accept_button.setToolTip(tr("ui.main.request_accept_trust_hint"))
+            else:
+                self.request_accept_button.setText(tr("ui.main.request_accept_device"))
+                self.request_accept_button.setToolTip(tr("ui.main.request_accept_device_hint"))
+            self.request_dismiss_button.setText(tr("ui.main.request_skip_device"))
+            self.request_dismiss_button.setToolTip(tr("ui.main.request_skip_device_hint"))
+        elif kind == "folder":
+            self.request_accept_button.setText(tr("ui.main.request_accept_folder"))
+            self.request_accept_button.setToolTip(tr("ui.main.request_accept_folder_hint"))
+            self.request_dismiss_button.setText(tr("ui.main.request_skip_folder"))
+            self.request_dismiss_button.setToolTip(tr("ui.main.request_skip_folder_hint"))
+        else:
+            self.request_accept_button.setText(tr("ui.main.request_accept"))
+            self.request_accept_button.setToolTip("")
+            self.request_dismiss_button.setText(tr("ui.main.request_dismiss"))
+            self.request_dismiss_button.setToolTip("")
 
     def accept_request(self) -> None:
         """Принимает выбранное устройство или предложенную папку."""
@@ -1151,7 +1193,12 @@ class MainWindow(QMainWindow):
         if data is None:
             return
         if data.get("kind") == "device":
-            self._accept_device(str(data["device_id"]), str(data["name"]))
+            peer_login = data.get("peer_login")
+            self._accept_device(
+                str(data["device_id"]),
+                str(data["name"]),
+                peer_login if isinstance(peer_login, str) else None,
+            )
         elif data.get("kind") == "folder":
             self._accept_folder(
                 str(data["folder_id"]),
@@ -1166,23 +1213,47 @@ class MainWindow(QMainWindow):
             return ()
         return tuple(str(item) for item in raw)
 
-    def _accept_device(self, device_id: str, name: str) -> None:
+    def _peer_name_for_device(self, device_id: str) -> str:
+        """Понятное имя пира по device ID или сам ID, если пир неизвестен."""
+        peer = self._peer_store.get_by_device_id(device_id)
+        return peer.display_name if peer is not None else device_id
+
+    def _accept_device(
+        self,
+        device_id: str,
+        name: str,
+        peer_login: str | None = None,
+    ) -> None:
         client = self._client
         self._set_busy(True)
         self._runner.run(
-            lambda: self._do_accept_device(client, device_id, name),
+            lambda: self._do_accept_device(client, device_id, name, peer_login),
             on_success=lambda _result: self._request_done(
-                tr("ui.main.request_device_accepted", name=name)
+                tr(
+                    "ui.main.request_device_trusted_done"
+                    if peer_login
+                    else "ui.main.request_device_accepted",
+                    name=name,
+                )
             ),
             on_error=self._task_failed,
         )
 
-    @staticmethod
-    def _do_accept_device(client: SyncthingApi, device_id: str, name: str) -> None:
+    def _do_accept_device(
+        self,
+        client: SyncthingApi,
+        device_id: str,
+        name: str,
+        peer_login: str | None,
+    ) -> None:
         client.ensure_device(device_id, name)
         dismiss = getattr(client, "dismiss_pending_device", None)
         if callable(dismiss):
             dismiss(device_id)
+        if peer_login:
+            peer = self._peer_store.get(peer_login)
+            if peer is not None and peer.status is not PeerStatus.TRUSTED:
+                self._peer_store.trust(peer_login)
 
     def _accept_folder(
         self,
@@ -1255,6 +1326,8 @@ class MainWindow(QMainWindow):
     def _request_done(self, message: str) -> None:
         self._set_busy(False)
         self._show_status(message)
+        self.peers_panel.refresh()
+        self._refresh_peers_page()
         self.refresh_statuses()
 
     def _dismiss_share_offers(self, folder_id: str, devices: tuple[str, ...]) -> None:
@@ -2703,6 +2776,11 @@ class MainWindow(QMainWindow):
         connections: dict[str, DeviceConnection] | None = None
         if self._device_stats is not None:
             connections = dict(self._device_stats.devices)
+        peer_names: dict[str, str] = {}
+        for peer in self._peer_store.peers():
+            if peer.syncthing_device_id:
+                peer_names[peer.syncthing_device_id] = peer.display_name
+                peer_names[_device_key(peer.syncthing_device_id)] = peer.display_name
         self.activity_panel.set_data(
             folders=self._config.folders,
             statuses=self._status_details,
@@ -2712,6 +2790,7 @@ class MainWindow(QMainWindow):
             speed_out=self._speed_out,
             paused=self._paused,
             updated_at=self._last_status_at or "—",
+            peer_names=peer_names,
         )
 
     # --- прочие окна -----------------------------------------------------------
@@ -2895,13 +2974,55 @@ class MainWindow(QMainWindow):
         if len(self._raw_log_lines) > _LOG_MAX_LINES:
             del self._raw_log_lines[: len(self._raw_log_lines) - _LOG_MAX_LINES]
         if not self._log_paused and self._log_line_matches(text):
-            self.log_view.appendPlainText(text)
+            self.log_view.appendPlainText(self._decorate_log_line(text))
 
     def _refresh_log_view(self) -> None:
         if self._log_paused:
             return
-        lines = [line for line in self._raw_log_lines if self._log_line_matches(line)]
+        replacements = self._log_replacements()
+        lines = [
+            self._decorate_log_line(line, replacements)
+            for line in self._raw_log_lines
+            if self._log_line_matches(line)
+        ]
         self.log_view.setPlainText("\n".join(lines))
+
+    def _log_replacements(self) -> list[tuple[str, str]]:
+        """Готовит замены ID папок и пиров на понятные названия.
+
+        Длинные токены идут первыми, чтобы короткий идентификатор не испортил
+        уже подставленное имя другого объекта.
+        """
+        replacements: dict[str, str] = {}
+        for folder in self._config.folders:
+            if folder.folder_id and folder.label.strip() and folder.label != folder.folder_id:
+                replacements[folder.folder_id] = f"{folder.label} ({folder.folder_id})"
+        for peer in self._peer_store.peers():
+            name = peer.display_name.strip()
+            if not name:
+                continue
+            device_id = peer.syncthing_device_id
+            if device_id:
+                if name != device_id:
+                    replacements[device_id] = f"{name} ({device_id})"
+                compact = _device_key(device_id)
+                if compact != device_id and name != compact:
+                    replacements[compact] = f"{name} ({compact})"
+            if peer.login and name != peer.login:
+                replacements[peer.login] = f"{name} ({peer.login})"
+        return sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
+
+    def _decorate_log_line(
+        self,
+        line: str,
+        replacements: list[tuple[str, str]] | None = None,
+    ) -> str:
+        """Дополняет строку журнала именами папок и пиров рядом с их ID."""
+        pairs = replacements if replacements is not None else self._log_replacements()
+        for token, replacement in pairs:
+            if token in line:
+                line = line.replace(token, replacement)
+        return line
 
     def _log_line_matches(self, line: str) -> bool:
         query = self.log_search_edit.text().strip().casefold()

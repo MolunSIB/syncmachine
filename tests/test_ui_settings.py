@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QDialog
 from pytestqt.qtbot import QtBot
 
 from core import paths
+from core.bootstrap import BootstrapConfig, portable_data_dir
 from core.config import AppConfig, SyncthingConfig, load_config
 from core.errors import SyncEngineError
 from core.identity import generate_identity
@@ -287,6 +288,52 @@ def test_drawer_opens_and_closes(qtbot: QtBot) -> None:
     drawer.close_drawer()
     assert not drawer.is_open
     qtbot.waitUntil(lambda: drawer.isHidden(), timeout=2000)
+
+
+def test_drawer_relocates_data(qtbot: QtBot, tmp_path: Path) -> None:
+    """Смена каталога копирует данные и сообщает о перезапуске."""
+    source = tmp_path / "data"
+    source.mkdir()
+    (source / "keep.txt").write_text("data", encoding="utf-8")
+    bootstrap = BootstrapConfig(
+        data_dir=str(source),
+        plugins_dir=str(source / "plugins"),
+        syncthing_dir=str(source / "syncthing"),
+    )
+    drawer = SettingsDrawer(
+        AppConfig(),
+        client_factory=lambda _config: FakeClient(),
+        config_path=source / "config.json",
+        bootstrap_config=bootstrap,
+    )
+    qtbot.addWidget(drawer)
+    target = tmp_path / "new-data"
+    drawer.form.data_dir_edit.setText(str(target))
+
+    with qtbot.waitSignal(drawer.relocated, timeout=2000) as blocker:
+        drawer.save()
+
+    assert blocker.args[0] == target.resolve()
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "data"
+    assert load_config(target / "config.json") is not None
+    assert drawer.form.data_location() == (target.resolve(), False)
+
+
+def test_form_portable_toggle_updates_path(qtbot: QtBot, tmp_path: Path) -> None:
+    """Переносимый режим показывает папку рядом с программой."""
+    bootstrap = BootstrapConfig(
+        data_dir=str(tmp_path / "data"),
+        plugins_dir=str(tmp_path / "plugins"),
+        syncthing_dir=str(tmp_path / "syncthing"),
+    )
+    form = SettingsForm(AppConfig(), bootstrap_config=bootstrap)
+    qtbot.addWidget(form)
+
+    form.portable_check.setChecked(True)
+
+    assert form.data_dir_edit.isReadOnly()
+    assert not form.data_browse_button.isEnabled()
+    assert form.data_location() == (portable_data_dir(), True)
 
 
 def test_form_collects_sync_notifications(qtbot: QtBot) -> None:

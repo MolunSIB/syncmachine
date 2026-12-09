@@ -14,7 +14,7 @@ from core.errors import InviteError, SyncEngineError
 from core.identity import Identity, generate_identity
 from core.invite import Invite, decode_invite, encode_invite
 from core.peer_store import Peer, PeerStatus, PeerStore
-from ui.peers_dialog import InviteCodeDialog, PeersDialog, PeersPanel
+from ui.peers_dialog import AddPeerDialog, InviteCodeDialog, PeersDialog, PeersPanel
 
 DEVICE_A = "A" * 56
 DEVICE_B = "B" * 56
@@ -65,17 +65,17 @@ def make_dialog(
     )
 
 
-def find_row(dialog: PeersDialog, login: str) -> int:
+def find_row(dialog: PeersDialog | PeersPanel, login: str) -> int:
     """Строка таблицы для логина."""
     for row in range(dialog.table.rowCount()):
-        item = dialog.table.item(row, 0)
+        item = dialog.table.item(row, 1)
         if item is not None and item.text() == login:
             return row
     raise AssertionError(f"нет пира {login}")
 
 
 def test_table_lists_peers(qtbot: QtBot, tmp_path: Path) -> None:
-    """Таблица показывает логин, компьютер, статус и device ID."""
+    """Имя идёт первым, затем логин, компьютер, статус и device ID."""
     store = PeerStore(tmp_path / "peer_store.json")
     trusted, _ = add_peer(store, "PC-A", DEVICE_A, trusted=True)
     pending, _ = add_peer(store, "PC-B", DEVICE_B)
@@ -84,10 +84,24 @@ def test_table_lists_peers(qtbot: QtBot, tmp_path: Path) -> None:
 
     assert dialog.table.rowCount() == 2
     row = find_row(dialog, trusted.login)
-    assert dialog.table.item(row, 1).text() == "PC-A"
-    assert dialog.table.item(row, 2).text() == "Доверенный"
-    assert dialog.table.item(row, 3).text() == DEVICE_A
+    assert dialog.table.item(row, 0).text() == "PC-A"
+    assert dialog.table.item(row, 2).text() == "PC-A"
+    assert dialog.table.item(row, 3).text() == "Доверенный"
+    assert dialog.table.item(row, 4).text() == DEVICE_A
     assert find_row(dialog, pending.login) >= 0
+
+
+def test_nickname_is_first_column(qtbot: QtBot, tmp_path: Path) -> None:
+    """Заданный никнейм виден в первой колонке вместо имени компьютера."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    peer, _ = add_peer(store, "PC-A", DEVICE_A)
+    store.set_nickname(peer.login, "Друг")
+    dialog = make_dialog(store)
+    qtbot.addWidget(dialog)
+
+    row = find_row(dialog, peer.login)
+    assert dialog.table.item(row, 0).text() == "Друг"
+    assert dialog.table.item(row, 2).text() == "PC-A"
 
 
 def test_network_column_marks_connections(qtbot: QtBot, tmp_path: Path) -> None:
@@ -98,18 +112,14 @@ def test_network_column_marks_connections(qtbot: QtBot, tmp_path: Path) -> None:
     qtbot.addWidget(panel)
 
     panel.set_connections({DEVICE_A: True})
-    row = next(
-        index
-        for index in range(panel.table.rowCount())
-        if panel.table.item(index, 0).text() == trusted.login
-    )
-    assert panel.table.item(row, 4).text() == "в сети"
+    row = find_row(panel, trusted.login)
+    assert panel.table.item(row, 5).text() == "в сети"
 
     panel.set_connections({DEVICE_A: False})
-    assert panel.table.item(row, 4).text() == "не в сети"
+    assert panel.table.item(row, 5).text() == "не в сети"
 
     panel.set_connections(None)
-    assert panel.table.item(row, 4).text() == "—"
+    assert panel.table.item(row, 5).text() == "—"
 
 
 def test_empty_store_placeholder(qtbot: QtBot, tmp_path: Path) -> None:
@@ -135,18 +145,18 @@ def test_trust_selected_peer(qtbot: QtBot, tmp_path: Path) -> None:
         lambda: (
             store.get(peer.login) is not None
             and store.get(peer.login).status is PeerStatus.TRUSTED
-            and dialog.trust_button.isEnabled()
+            and dialog.revoke_button.isEnabled()
         ),
         timeout=5000,
     )
     assert peer.login in dialog.status_label.text()
-    assert dialog.trust_button.isEnabled()
+    assert not dialog.trust_button.isEnabled()
 
 
 def test_reject_and_revoke(qtbot: QtBot, tmp_path: Path) -> None:
-    """Отклонение и отзыв доверия возвращают ожидаемые статусы."""
+    """«Отклонить» решает запрос, «Отозвать доверие» снимает уже выданное."""
     store = PeerStore(tmp_path / "peer_store.json")
-    peer, _ = add_peer(store, "PC-A", DEVICE_A, trusted=True)
+    peer, _ = add_peer(store, "PC-A", DEVICE_A)
     dialog = make_dialog(store)
     qtbot.addWidget(dialog)
     dialog.table.selectRow(find_row(dialog, peer.login))
@@ -156,6 +166,16 @@ def test_reject_and_revoke(qtbot: QtBot, tmp_path: Path) -> None:
         lambda: (
             store.get(peer.login) is not None
             and store.get(peer.login).status is PeerStatus.REJECTED
+        ),
+        timeout=5000,
+    )
+    assert not dialog.revoke_button.isEnabled()
+
+    dialog.trust_button.click()
+    qtbot.waitUntil(
+        lambda: (
+            store.get(peer.login) is not None
+            and store.get(peer.login).status is PeerStatus.TRUSTED
             and dialog.revoke_button.isEnabled()
         ),
         timeout=5000,
@@ -164,25 +184,24 @@ def test_reject_and_revoke(qtbot: QtBot, tmp_path: Path) -> None:
     dialog.revoke_button.click()
     qtbot.waitUntil(
         lambda: (
-            store.get(peer.login) is not None
-            and store.get(peer.login).status is PeerStatus.PENDING
-            and dialog.revoke_button.isEnabled()
+            store.get(peer.login) is not None and store.get(peer.login).status is PeerStatus.PENDING
         ),
         timeout=5000,
     )
 
 
 def test_action_without_selection(qtbot: QtBot, tmp_path: Path) -> None:
-    """Без выбранной строки действие не выполняется."""
+    """Без выбранной строки кнопки решений недоступны."""
     store = PeerStore(tmp_path / "peer_store.json")
     add_peer(store, "PC-A", DEVICE_A)
     dialog = make_dialog(store)
     qtbot.addWidget(dialog)
     dialog.table.clearSelection()
 
-    dialog.trust_button.click()
-
-    assert dialog.status_label.text() == "Выберите пира в списке."
+    assert not dialog.trust_button.isEnabled()
+    assert not dialog.reject_button.isEnabled()
+    assert not dialog.revoke_button.isEnabled()
+    assert not dialog.rename_button.isEnabled()
 
 
 def test_invite_code_contains_local_identity(qtbot: QtBot, tmp_path: Path) -> None:
@@ -214,12 +233,15 @@ def test_add_peer_by_code(qtbot: QtBot, tmp_path: Path) -> None:
         )
     )
 
-    peer = dialog.add_peer_by_code(code)
+    peer = dialog.add_peer_by_code(code, "Другой ПК")
 
     assert peer.login == remote.login
+    assert peer.display_name == "Другой ПК"
     assert store.get(remote.login) is not None
     assert store.get(remote.login).hostname == "Remote-PC"
+    assert store.get(remote.login).nickname == "Другой ПК"
     assert dialog.table.rowCount() == 1
+    assert dialog.table.item(0, 0).text() == "Другой ПК"
 
 
 def test_invalid_code_rejected(qtbot: QtBot, tmp_path: Path) -> None:
@@ -301,6 +323,9 @@ def test_add_by_code_button(
         def code(self) -> str:
             return code
 
+        def nickname(self) -> str:
+            return ""
+
     monkeypatch.setattr("ui.peers_dialog.AddPeerDialog", FakeAddDialog)
     dialog = make_dialog(store)
     qtbot.addWidget(dialog)
@@ -309,6 +334,28 @@ def test_add_by_code_button(
 
     qtbot.waitUntil(lambda: store.get(remote.login) is not None, timeout=5000)
     assert remote.login in dialog.status_label.text()
+
+
+def test_add_peer_dialog_suggests_hostname(qtbot: QtBot) -> None:
+    """Поле имени подсказывает автоматическое имя компьютера из кода."""
+    remote = generate_identity()
+    code = encode_invite(
+        Invite(
+            device_id=DEVICE_B,
+            login=remote.login,
+            public_key=remote.public_key,
+            hostname="Remote-PC",
+        )
+    )
+    dialog = AddPeerDialog()
+    qtbot.addWidget(dialog)
+
+    dialog.code_edit.setPlainText(code)
+
+    assert dialog.ok_button.isEnabled()
+    assert dialog.name_edit.placeholderText() == "Remote-PC"
+    assert "Remote-PC" in dialog.name_hint.text()
+    assert dialog.nickname() == ""
 
 
 def test_invite_code_dialog_copy(qtbot: QtBot) -> None:

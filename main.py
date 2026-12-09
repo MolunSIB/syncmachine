@@ -18,7 +18,15 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from core import paths
-from core.bootstrap import BootstrapConfig, apply_bootstrap, load_bootstrap, save_bootstrap
+from core.bootstrap import (
+    BootstrapConfig,
+    apply_bootstrap,
+    ensure_directories,
+    ensure_managed_syncthing,
+    load_bootstrap,
+    recover_existing_config,
+    save_bootstrap,
+)
 from core.config import AppConfig, SyncthingConfig, load_or_create_config, save_config
 from core.errors import SyncMachineError
 from core.folder_service import SyncthingApi
@@ -84,6 +92,7 @@ def build_app(
     plugins_dir: Path | None = None,
     client_factory: ClientFactory = SyncthingClient,
     syncthing_manager: SyncthingManager | None = None,
+    bootstrap_config: BootstrapConfig | None = None,
 ) -> AppContext:
     """Собирает слои приложения и возвращает готовый контекст."""
     paths.ensure_app_home()
@@ -118,6 +127,7 @@ def build_app(
         plugin_registry=registry,
         config_path=paths.config_path(),
         syncmeta_root=Path(config.syncmeta_dir).expanduser() if config.syncmeta_dir else None,
+        bootstrap_config=bootstrap_config,
     )
     window.report_plugin_failures(registry.failures)
     return AppContext(
@@ -141,23 +151,39 @@ def _prepare_bootstrap(app: QApplication) -> tuple[BootstrapConfig | None, Synct
 
     config = load_bootstrap()
     if config is None:
+        config = recover_existing_config()
+    if config is None:
         config = run_setup_wizard()
         if config is None:
             return None, None
         save_bootstrap(config)
 
     apply_bootstrap(config)
+    ensure_directories(config)
+    ensure_managed_syncthing(config)
     manager = SyncthingManager(config.syncthing_path, config.syncthing_executable)
     return config, manager
 
 
-def run(app: QApplication, syncthing_manager: SyncthingManager | None = None) -> int:
+def run(
+    app: QApplication,
+    syncthing_manager: SyncthingManager | None = None,
+    bootstrap_config: BootstrapConfig | None = None,
+) -> int:
     """Показывает главное окно, согласует конфигурацию и запускает цикл событий."""
     try:
-        if syncthing_manager is None:
+        if syncthing_manager is None and bootstrap_config is None:
             context = build_app(app)
-        else:
+        elif bootstrap_config is None:
             context = build_app(app, syncthing_manager=syncthing_manager)
+        elif syncthing_manager is None:
+            context = build_app(app, bootstrap_config=bootstrap_config)
+        else:
+            context = build_app(
+                app,
+                syncthing_manager=syncthing_manager,
+                bootstrap_config=bootstrap_config,
+            )
     except SyncMachineError as exc:
         show_error(None, str(exc))
         return 1
@@ -185,7 +211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     if config is None and not os.environ.get(paths.HOME_ENV_VAR):
         return 1
-    return run(app, syncthing_manager=manager)
+    return run(app, syncthing_manager=manager, bootstrap_config=config)
 
 
 if __name__ == "__main__":

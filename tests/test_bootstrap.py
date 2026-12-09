@@ -12,6 +12,7 @@ from core import bootstrap
 from core.bootstrap import BootstrapConfig
 from core.errors import BootstrapError
 from core.plugin_registry import PLUGINS_ENV_VAR
+from core.syncthing_install import syncthing_binary_name
 
 
 def make_config(tmp_path: Path, source: str = "embedded") -> BootstrapConfig:
@@ -68,6 +69,134 @@ def test_pointer_without_version_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(BootstrapError):
         bootstrap.load_bootstrap(path)
+
+
+def test_portable_config_uses_relative_paths(tmp_path: Path) -> None:
+    """Переносимый указатель хранит относительные пути и работает после переноса."""
+    config = bootstrap.portable_config(tmp_path)
+    path = tmp_path / "bootstrap.json"
+
+    bootstrap.save_bootstrap(config, path)
+    loaded = bootstrap.load_bootstrap(path)
+
+    assert loaded is not None
+    assert loaded.is_portable
+    assert loaded.data_path == tmp_path
+    assert loaded.plugins_path == tmp_path / "plugins"
+    assert loaded.syncthing_executable == tmp_path / "syncthing" / syncthing_binary_name()
+    assert json.loads(path.read_text(encoding="utf-8"))["data_dir"] == "."
+
+
+def test_recover_existing_config_finds_data_without_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Данные без bootstrap.json не заставляют проходить мастер заново."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text("{}", encoding="utf-8")
+    profile_config = BootstrapConfig(
+        data_dir=str(data),
+        plugins_dir=str(data / "plugins"),
+        syncthing_dir=str(data / "syncthing"),
+    )
+    monkeypatch.setattr(bootstrap, "portable_data_dir", lambda: tmp_path / "portable")
+    monkeypatch.setattr(bootstrap, "default_bootstrap_config", lambda: profile_config)
+    monkeypatch.setattr(
+        bootstrap, "bootstrap_path", lambda: tmp_path / "profile" / "bootstrap.json"
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "portable_bootstrap_path",
+        lambda: tmp_path / "portable" / "bootstrap.json",
+    )
+
+    recovered = bootstrap.recover_existing_config()
+
+    assert recovered is not None
+    assert recovered.data_path == data
+    assert (tmp_path / "profile" / "bootstrap.json").is_file()
+
+
+def test_ensure_managed_syncthing_restores_missing_binary(tmp_path: Path) -> None:
+    """Удалённый каталог данных не оставляет приложение без Syncthing."""
+    bundled = tmp_path / "bundled" / syncthing_binary_name()
+    bundled.parent.mkdir()
+    bundled.write_bytes(b"binary")
+    config = make_config(tmp_path)
+
+    restored = bootstrap.ensure_managed_syncthing(config, bundled=bundled)
+
+    assert restored == config.syncthing_executable
+    assert restored.read_bytes() == b"binary"
+
+
+def test_relocate_data_copies_and_writes_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Перенос данных копирует файлы до переключения указателя."""
+    source = tmp_path / "data"
+    source.mkdir()
+    (source / "config.json").write_text("{}", encoding="utf-8")
+    config = BootstrapConfig(
+        data_dir=str(source),
+        plugins_dir=str(source / "plugins"),
+        syncthing_dir=str(source / "syncthing"),
+    )
+    pointer = tmp_path / "profile" / "bootstrap.json"
+    monkeypatch.setattr(bootstrap, "bootstrap_path", lambda: pointer)
+    monkeypatch.setattr(
+        bootstrap,
+        "portable_bootstrap_path",
+        lambda: tmp_path / "portable" / "bootstrap.json",
+    )
+    target = tmp_path / "new-data"
+
+    moved, saved_path = bootstrap.relocate_data(config, target, portable=False)
+
+    assert saved_path == pointer
+    assert (target / "config.json").is_file()
+    assert moved.data_path == target.resolve()
+    loaded = bootstrap.load_bootstrap(pointer)
+    assert loaded is not None
+    assert loaded.data_path == target.resolve()
+
+
+def test_relocate_data_turns_off_portable_without_moving(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Отключение переносимого режима переключает указатель на абсолютный."""
+    portable_root = tmp_path / "portable"
+    portable_root.mkdir()
+    (portable_root / "config.json").write_text("{}", encoding="utf-8")
+    config = BootstrapConfig(
+        data_dir=".",
+        plugins_dir="plugins",
+        syncthing_dir="syncthing",
+        base_dir=portable_root,
+    )
+    pointer = tmp_path / "profile" / "bootstrap.json"
+    portable_pointer = portable_root / "bootstrap.json"
+    monkeypatch.setattr(bootstrap, "bootstrap_path", lambda: pointer)
+    monkeypatch.setattr(bootstrap, "portable_bootstrap_path", lambda: portable_pointer)
+
+    moved, saved_path = bootstrap.relocate_data(
+        config,
+        portable_root,
+        portable=False,
+        copy=False,
+    )
+
+    assert saved_path == pointer
+    assert moved.is_portable is False
+    assert moved.data_path == portable_root.resolve()
+    assert pointer.is_file()
+    assert not portable_pointer.exists()
+    loaded = bootstrap.load_bootstrap(pointer)
+    assert loaded is not None
+    assert loaded.is_portable is False
 
 
 def test_pointer_with_relative_path_is_rejected(tmp_path: Path) -> None:
