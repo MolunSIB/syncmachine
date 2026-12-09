@@ -6,11 +6,12 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.6** — the Windows `.exe` is ready; the Linux build is
-> not published in this release, but the build tools are preserved. The folders
-> page shows a plain-language sync summary with the remaining size and online
-> peers, the Peers page manages trust and invitations in place, and sync
-> notifications can be turned off in settings. The first-run wizard chooses
+> Status: **version 0.1.7** — the Windows `.exe` is ready; the Linux build is
+> not published in this release, but the build tools are preserved. Notifications
+> appear as compact toasts over the window without moving the layout. The Sync
+> page shows speed, progress and current files, and synchronization can be paused
+> globally or per folder. The Peers page accepts incoming device and folder
+> invitations and lets you set nicknames. The first-run wizard chooses
 > directories and how Syncthing is installed, and the application starts and
 > stops managed Syncthing by itself. Folders have local “two-way”, “send only”
 > and “receive only” modes, file versioning, version history with restore, and
@@ -177,6 +178,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 19 | Version history and restore (`0.1.4`) | done |
 | 20 | Syncthing 2.x compatibility (`0.1.5`) | done |
 | 21 | Sync overview, peer management on the Peers page, single settings entry (`0.1.6`) | done |
+| 22 | Compact notifications, stable tables, pause and sync details, incoming invitations (`0.1.7`) | done |
 
 ## How Syncthing works
 
