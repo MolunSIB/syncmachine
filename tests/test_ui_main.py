@@ -1315,6 +1315,7 @@ def test_folder_pause_is_persisted(
         lambda: env.config.get_folder(FOLDER_ID).paused is True,
         timeout=5000,
     )
+    qtbot.waitUntil(lambda: (tmp_path / "config.json").is_file(), timeout=5000)
     saved = load_config(tmp_path / "config.json")
     assert saved.get_folder(FOLDER_ID).paused is True
 

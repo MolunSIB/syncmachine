@@ -9,10 +9,29 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from core import i18n
+from core import bootstrap, i18n
 
 # Тесты не должны открывать настоящие окна.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+@pytest.fixture(autouse=True)
+def isolate_bootstrap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Уводит указатель каталогов из профиля пользователя во временный каталог."""
+    profile = tmp_path / "profile"
+    monkeypatch.setattr(
+        bootstrap,
+        "user_config_dir",
+        lambda *_args, **_kwargs: str(profile / "config"),
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "user_data_dir",
+        lambda *_args, **_kwargs: str(profile / "data"),
+    )
 
 
 @pytest.fixture(autouse=True)
