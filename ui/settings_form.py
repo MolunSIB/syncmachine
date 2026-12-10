@@ -177,6 +177,20 @@ class SettingsForm(QWidget):
         self.sync_notifications_check.setChecked(config.sync_notifications)
         self.sync_notifications_check.setToolTip(tr("ui.settings.sync_notifications_hint"))
 
+        self.close_mode_combo = QComboBox(page)
+        for key, label in (
+            ("quit", "ui.settings.close_mode.quit"),
+            ("tray", "ui.settings.close_mode.tray"),
+            ("ask", "ui.settings.close_mode.ask"),
+        ):
+            self.close_mode_combo.addItem(tr(label), key)
+        close_index = self.close_mode_combo.findData(config.close_mode)
+        if close_index >= 0:
+            self.close_mode_combo.setCurrentIndex(close_index)
+        close_hint = QLabel(tr("ui.settings.close_mode_hint"), page)
+        close_hint.setWordWrap(True)
+        close_hint.setObjectName("hint")
+
         form.addRow(tr("ui.settings.language"), self.language_combo)
         form.addRow(tr("ui.settings.syncmeta_dir"), syncmeta_row)
         if self._bootstrap is not None:
@@ -188,6 +202,8 @@ class SettingsForm(QWidget):
         form.addRow(self.unsigned_check)
         form.addRow(unsigned_hint)
         form.addRow(self.sync_notifications_check)
+        form.addRow(tr("ui.settings.close_mode"), self.close_mode_combo)
+        form.addRow(close_hint)
         form.addRow(hint)
         return page
 
@@ -346,6 +362,7 @@ class SettingsForm(QWidget):
 
         locale = self.language_combo.currentData()
         theme = self.theme_combo.currentData()
+        close_mode = self.close_mode_combo.currentData()
         config = AppConfig(
             syncthing=syncthing,
             syncmeta_dir=syncmeta_dir,
@@ -357,6 +374,7 @@ class SettingsForm(QWidget):
             last_section=self._config.last_section,
             allow_unsigned_plugins=self.unsigned_check.isChecked(),
             sync_notifications=self.sync_notifications_check.isChecked(),
+            close_mode=close_mode if isinstance(close_mode, str) else "quit",
             plugin_settings={
                 key: dict(value) for key, value in self._config.plugin_settings.items()
             },
@@ -383,6 +401,9 @@ class SettingsForm(QWidget):
         self.colorblind_check.setChecked(config.colorblind)
         self.unsigned_check.setChecked(config.allow_unsigned_plugins)
         self.sync_notifications_check.setChecked(config.sync_notifications)
+        close_index = self.close_mode_combo.findData(config.close_mode)
+        if close_index >= 0:
+            self.close_mode_combo.setCurrentIndex(close_index)
         self.show_status("")
 
     def set_accent(self, value: str | None) -> bool:

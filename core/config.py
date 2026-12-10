@@ -168,6 +168,8 @@ _SECTION_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 DEFAULT_THEME = "system"
 DEFAULT_SECTION = "folders"
+CLOSE_MODES = ("quit", "tray", "ask")
+DEFAULT_CLOSE_MODE = "quit"
 
 
 def new_folder_id() -> str:
@@ -334,6 +336,7 @@ class AppConfig:
     last_section: str = DEFAULT_SECTION
     allow_unsigned_plugins: bool = False
     sync_notifications: bool = True
+    close_mode: str = DEFAULT_CLOSE_MODE
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     folders: list[FolderConfig] = field(default_factory=list)
     version: int = CONFIG_VERSION
@@ -375,6 +378,8 @@ class AppConfig:
             raise ConfigError(tr("error.config.unsigned_not_bool"))
         if not isinstance(self.sync_notifications, bool):
             raise ConfigError(tr("error.config.sync_notifications_not_bool"))
+        if self.close_mode not in CLOSE_MODES:
+            raise ConfigError(tr("error.config.close_mode_invalid", mode=self.close_mode))
         _validate_plugin_settings(
             self.plugin_settings,
             tr("context.global_settings"),
@@ -425,6 +430,7 @@ class AppConfig:
             "last_section": self.last_section,
             "allow_unsigned_plugins": self.allow_unsigned_plugins,
             "sync_notifications": self.sync_notifications,
+            "close_mode": self.close_mode,
             "plugin_settings": self.plugin_settings,
             "folders": [folder.to_dict() for folder in self.folders],
         }
@@ -482,6 +488,10 @@ class AppConfig:
         if not isinstance(sync_notifications, bool):
             raise ConfigError(tr("error.config.sync_notifications_not_bool"))
 
+        close_mode = data.get("close_mode", DEFAULT_CLOSE_MODE)
+        if not isinstance(close_mode, str):
+            raise ConfigError(tr("error.config.close_mode_invalid", mode=close_mode))
+
         raw_folders = data.get("folders", [])
         if not isinstance(raw_folders, list):
             raise ConfigError(tr("error.config.folders_not_list"))
@@ -497,6 +507,7 @@ class AppConfig:
             last_section=last_section,
             allow_unsigned_plugins=allow_unsigned_plugins,
             sync_notifications=sync_notifications,
+            close_mode=close_mode,
             plugin_settings=_optional_plugin_settings(data, "plugin_settings"),
             folders=[FolderConfig.from_dict(item) for item in raw_folders],
             # После миграции файл всегда сохраняется в актуальной версии.

@@ -209,6 +209,29 @@ def test_sync_notifications_type_checked(tmp_path: Path) -> None:
         load_config(path)
 
 
+def test_close_mode_defaults_to_quit(tmp_path: Path) -> None:
+    """Старое поведение закрытия сохраняется по умолчанию."""
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"version": 1, "folders": []}), encoding="utf-8")
+
+    assert load_config(path).close_mode == "quit"
+
+
+def test_close_mode_roundtrip(tmp_path: Path) -> None:
+    """Режим закрытия сохраняется и читается."""
+    config = AppConfig(close_mode="tray")
+
+    loaded = load_config(save_config(config, tmp_path / "config.json"))
+
+    assert loaded.close_mode == "tray"
+
+
+def test_invalid_close_mode_rejected() -> None:
+    """Неизвестный режим закрытия не проходит проверку."""
+    with pytest.raises(ConfigError, match="закрытия"):
+        AppConfig(close_mode="minimize").validate()
+
+
 def test_folder_mode_defaults_to_sendreceive(tmp_path: Path) -> None:
     """Новая папка по умолчанию двусторонняя."""
     assert make_folder(tmp_path).mode is FolderMode.SEND_RECEIVE

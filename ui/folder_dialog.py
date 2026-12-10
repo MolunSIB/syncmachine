@@ -363,12 +363,19 @@ class FolderDialog(QDialog):
             item = QListWidgetItem(
                 tr(
                     "ui.folder.peer_line",
-                    login=peer.login,
+                    name=peer.display_name,
                     hostname=peer.hostname,
                     status=status,
                 )
             )
             item.setData(Qt.ItemDataRole.UserRole, peer.login)
+            item.setToolTip(
+                tr(
+                    "ui.folder.peer_tooltip",
+                    login=peer.login,
+                    device_id=peer.syncthing_device_id or "—",
+                )
+            )
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             if peer.status is PeerStatus.TRUSTED:
                 item.setCheckState(

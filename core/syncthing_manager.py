@@ -137,12 +137,19 @@ class SyncthingManager:
         )
 
     def command(self) -> list[str]:
-        """Команда запуска Syncthing с отдельным домашним каталогом."""
+        """Команда запуска Syncthing с отдельным домашним каталогом.
+
+        ``--no-restart`` не даёт Syncthing перезапустить себя после смены
+        конфигурации, а ``--no-upgrade`` запрещает автообновление, которое
+        подменяло бинарник и оставляло процесс после закрытия приложения.
+        """
         return [
             str(self.executable),
             "serve",
             f"--home={self.home}",
             "--no-browser",
+            "--no-restart",
+            "--no-upgrade",
             f"--gui-address={self.gui_address}",
         ]
 
@@ -150,6 +157,30 @@ class SyncthingManager:
         """Жив ли запущенный этим менеджером процесс."""
         process = self._process
         return process is not None and process.poll() is None
+
+    def is_ready(self) -> bool:
+        """Отвечает ли REST API прямо сейчас, без ожидания и опроса.
+
+        Метод используется интерфейсом, чтобы показывать ход запуска и не
+        выдавать ошибку, пока Syncthing ещё поднимается.
+        """
+        process = self._process
+        if process is not None and process.poll() is not None:
+            return False
+        settings = self._settings
+        if settings is None:
+            try:
+                settings = self.ensure_initialized()
+            except (OSError, SyncthingProcessError):
+                return False
+        try:
+            response = requests.get(
+                f"{settings.url}/rest/noauth/health",
+                timeout=1,
+            )
+        except requests.RequestException:
+            return False
+        return response.status_code == 200
 
     def start(self, *, wait: bool = True) -> bool:
         """Запускает Syncthing; возвращает True, если процесс создан заново."""

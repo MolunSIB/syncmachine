@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -338,6 +339,20 @@ def test_pending_peer_is_disabled(qtbot: QtBot, tmp_path: Path) -> None:
     dialog.path_edit.setText(str(tmp_path / "world"))
 
     assert dialog.collect_folder().peers == (trusted.login,)
+
+
+def test_peer_line_shows_nickname(qtbot: QtBot, tmp_path: Path) -> None:
+    """В списке пиров видно никнейм, чтобы понять, кому давать доступ."""
+    peers, trusted, pending = make_peers(tmp_path)
+    named = replace(trusted, nickname="Друг")
+    dialog = FolderDialog([DemoPlugin()], [named, pending])
+    qtbot.addWidget(dialog)
+
+    item = peer_item(dialog, named.login)
+
+    assert "Друг" in item.text()
+    assert "PC-A" in item.text()
+    assert named.login in item.toolTip()
 
 
 def test_minecraft_fields_and_meta_values(qtbot: QtBot, tmp_path: Path) -> None:

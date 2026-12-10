@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -24,6 +25,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QIcon,
     QKeySequence,
     QResizeEvent,
     QShortcut,
@@ -43,10 +45,12 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -98,6 +102,7 @@ from core.sync_engine import (
     SyncState,
     SyncthingClient,
 )
+from core.syncthing_manager import SyncthingManager
 from core.versions import FileVersion, VersionScanReport, scan_versions
 from ui.async_task import TaskRunner
 from ui.conflicts_dialog import ConflictDialog
@@ -138,6 +143,18 @@ _SECTION_INDEX = {"folders": 0, "peers": 1, "plugins": 2, "log": 3, "activity": 
 def _device_key(device_id: str) -> str:
     """Приводит device ID к виду без разделителей для сравнения."""
     return device_id.strip().replace("-", "").replace(" ", "").upper()
+
+
+def _asset_path(name: str) -> Path | None:
+    """Находит файл ресурса и в исходниках, и в собранном приложении."""
+    frozen = getattr(sys, "_MEIPASS", None)
+    roots = [Path(frozen)] if frozen else []
+    roots.append(Path(__file__).resolve().parents[1])
+    for root in roots:
+        candidate = root / "assets" / name
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 @dataclass(frozen=True)
@@ -239,11 +256,14 @@ class MainWindow(QMainWindow):
         config_path: Path | None = None,
         syncmeta_root: Path | None = None,
         bootstrap_config: BootstrapConfig | None = None,
+        syncthing_manager: SyncthingManager | None = None,
         refresh_interval_ms: int = 15_000,
+        activity_refresh_interval_ms: int = 2_000,
     ) -> None:
         super().__init__(parent)
         self._config = config
         self._bootstrap = bootstrap_config
+        self._syncthing = syncthing_manager
         self._peer_store = peer_store
         self._registry = plugin_registry
         self._trust_store = plugin_trust_store or PublisherTrustStore()
@@ -292,6 +312,17 @@ class MainWindow(QMainWindow):
         self._speed_in: float | None = None
         self._speed_out: float | None = None
         self._pending_share: tuple[str, tuple[str, ...]] | None = None
+        self._activity_refresh_interval_ms = max(0, activity_refresh_interval_ms)
+        self._service_busy = False
+        self._startup_deadline = 0.0
+        self._startup_check_pending = False
+        self._shutting_down = False
+        self._force_quit = False
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._tray_open_action: QAction | None = None
+        self._tray_quit_action: QAction | None = None
+        self._tray_hint_shown = False
 
         self.setWindowTitle(tr("ui.main.title"))
         self.resize(1120, 760)
@@ -306,16 +337,30 @@ class MainWindow(QMainWindow):
         self._log_emitter.message.connect(self._append_log)
         self._load_log_tail()
 
-        self.refresh_folders()
-        self.refresh_statuses()
-        self.show_section(self._section)
-        if config.last_section == "settings":
-            QTimer.singleShot(0, self.open_settings_drawer)
-
         self._timer = QTimer(self)
         if refresh_interval_ms > 0:
             self._timer.timeout.connect(self.refresh_statuses)
             self._timer.start(refresh_interval_ms)
+
+        self._activity_timer = QTimer(self)
+        if self._activity_refresh_interval_ms > 0:
+            self._activity_timer.setInterval(self._activity_refresh_interval_ms)
+            self._activity_timer.timeout.connect(self._auto_refresh_activity)
+
+        self._startup_timer = QTimer(self)
+        self._startup_timer.setInterval(500)
+        self._startup_timer.timeout.connect(self._poll_startup)
+
+        self._setup_tray()
+
+        self.refresh_folders()
+        if self._syncthing is None:
+            self.refresh_statuses()
+        else:
+            self._set_connection("starting")
+        self.show_section(self._section)
+        if config.last_section == "settings":
+            QTimer.singleShot(0, self.open_settings_drawer)
 
     # --- построение интерфейса -------------------------------------------------
 
@@ -439,6 +484,19 @@ class MainWindow(QMainWindow):
         self.connection_label.setObjectName("syncUnknown")
         self.connection_label.setWordWrap(True)
         layout.addWidget(self.connection_label)
+
+        self.service_start_button = QPushButton(tr("ui.main.service_start"), sidebar)
+        self.service_start_button.setToolTip(tr("ui.main.service_start_tooltip"))
+        self.service_start_button.clicked.connect(self.start_service)
+        self.service_stop_button = QPushButton(tr("ui.main.service_stop"), sidebar)
+        self.service_stop_button.setToolTip(tr("ui.main.service_stop_tooltip"))
+        self.service_stop_button.clicked.connect(self.stop_service)
+        service_row = QHBoxLayout()
+        service_row.setContentsMargins(0, 0, 0, 0)
+        service_row.setSpacing(4)
+        service_row.addWidget(self.service_start_button)
+        service_row.addWidget(self.service_stop_button)
+        layout.addLayout(service_row)
         return sidebar
 
     def _nav_button(self, parent: QWidget, text: str, section: str) -> QPushButton:
@@ -884,6 +942,12 @@ class MainWindow(QMainWindow):
             self._refresh_log_view()
         elif section == "activity":
             self._update_activity()
+            if self._activity_refresh_interval_ms > 0:
+                self._activity_timer.start()
+            if self._connection_state == "online" and not self._status_task:
+                self.refresh_statuses()
+        else:
+            self._activity_timer.stop()
 
     def _focus_search(self) -> None:
         self.show_section("folders")
@@ -2479,6 +2543,8 @@ class MainWindow(QMainWindow):
 
     def refresh_statuses(self) -> None:
         """Запрашивает состояние папок у Syncthing в фоне."""
+        if self._connection_state in ("starting", "stopping"):
+            return
         if self._status_task:
             self._status_refresh_pending = True
             return
@@ -2694,6 +2760,12 @@ class MainWindow(QMainWindow):
         if state == "online":
             text = tr("ui.main.connection_online")
             name = "syncOnline"
+        elif state == "starting":
+            text = tr("ui.main.connection_starting")
+            name = "syncUnknown"
+        elif state == "stopping":
+            text = tr("ui.main.connection_stopping")
+            name = "syncUnknown"
         elif state == "offline":
             text = tr("ui.main.connection_offline")
             name = "syncOffline"
@@ -2704,6 +2776,7 @@ class MainWindow(QMainWindow):
         self.connection_label.setObjectName(name)
         self.connection_label.style().unpolish(self.connection_label)
         self.connection_label.style().polish(self.connection_label)
+        self._update_service_buttons()
         self._update_sync_overview()
 
     # --- пауза и подробности обмена --------------------------------------------
@@ -2793,6 +2866,233 @@ class MainWindow(QMainWindow):
             peer_names=peer_names,
         )
 
+    def _auto_refresh_activity(self) -> None:
+        """Обновляет открытый раздел синхронизации не чаще заданного интервала."""
+        if self._connection_state in ("starting", "stopping"):
+            return
+        self.refresh_statuses()
+
+    # --- управляемая служба Syncthing ------------------------------------------
+
+    def begin_managed_startup(self) -> None:
+        """Начинает ждать готовности Syncthing, не показывая ошибку сразу."""
+        if self._syncthing is None:
+            self.reconcile_startup()
+            return
+        self._start_ready_wait()
+
+    def _start_ready_wait(self) -> None:
+        manager = self._syncthing
+        if manager is None or self._shutting_down:
+            return
+        timeout = float(getattr(manager, "startup_timeout", 30.0))
+        self._startup_deadline = time.monotonic() + timeout
+        self._startup_check_pending = False
+        self._set_connection("starting")
+        self._startup_timer.start()
+        self._poll_startup()
+
+    def _poll_startup(self) -> None:
+        """Проверяет готовность Syncthing в фоне и обновляет статус."""
+        manager = self._syncthing
+        if manager is None or self._shutting_down or self._startup_check_pending:
+            return
+        if not bool(manager.is_running()):
+            self._startup_timer.stop()
+            self._startup_failed(tr("ui.main.startup_process_exited"))
+            return
+        if time.monotonic() >= self._startup_deadline:
+            self._startup_timer.stop()
+            timeout = int(float(getattr(manager, "startup_timeout", 30.0)))
+            self._startup_failed(tr("ui.main.startup_failed", seconds=timeout))
+            return
+        self._startup_check_pending = True
+        self._runner.run(
+            manager.is_ready,
+            on_success=self._startup_checked,
+            on_error=lambda _message: self._startup_checked(False),
+        )
+
+    def _startup_checked(self, result: object) -> None:
+        self._startup_check_pending = False
+        manager = self._syncthing
+        if manager is None or self._shutting_down:
+            return
+        if result is True:
+            self._startup_timer.stop()
+            self._set_connection("online")
+            self.refresh_statuses()
+            self.reconcile_startup()
+            return
+        if not bool(manager.is_running()):
+            self._startup_timer.stop()
+            self._startup_failed(tr("ui.main.startup_process_exited"))
+
+    def _startup_failed(self, message: str) -> None:
+        self._reset_status_snapshot()
+        self._set_connection("offline")
+        self.refresh_folders()
+        self._show_status(message, error=True)
+        self._notify_error(message)
+
+    def start_service(self) -> None:
+        """Запускает управляемый Syncthing из интерфейса."""
+        manager = self._syncthing
+        if manager is None or self._service_busy:
+            return
+        if self._connection_state == "online":
+            return
+        self._service_busy = True
+        self._set_connection("starting")
+        self._update_buttons()
+        self._show_status(tr("ui.main.service_starting"))
+        self._runner.run(
+            lambda: manager.start(wait=False),
+            on_success=self._service_started,
+            on_error=self._service_start_failed,
+        )
+
+    def _service_started(self, _result: object) -> None:
+        self._service_busy = False
+        self._update_buttons()
+        self._show_status(tr("ui.main.service_started"))
+        self._start_ready_wait()
+
+    def _service_start_failed(self, message: str) -> None:
+        self._service_busy = False
+        self._set_connection("offline")
+        self._update_buttons()
+        self._show_status(tr("ui.main.service_start_failed", error=message), error=True)
+        self._notify_error(tr("ui.main.service_start_failed", error=message))
+
+    def stop_service(self) -> None:
+        """Останавливает управляемый Syncthing из интерфейса."""
+        manager = self._syncthing
+        if manager is None or self._service_busy:
+            return
+        self._service_busy = True
+        self._startup_timer.stop()
+        self._set_connection("stopping")
+        self._update_buttons()
+        self._show_status(tr("ui.main.service_stopping"))
+        self._runner.run(
+            manager.stop,
+            on_success=self._service_stopped,
+            on_error=self._service_stop_failed,
+        )
+
+    def _service_stopped(self, _result: object) -> None:
+        self._service_busy = False
+        self._reset_status_snapshot()
+        self._set_connection("offline")
+        self.refresh_folders()
+        self._show_status(tr("ui.main.service_stopped"))
+
+    def _service_stop_failed(self, message: str) -> None:
+        manager = self._syncthing
+        self._service_busy = False
+        running = manager is not None and bool(manager.is_running())
+        self._set_connection("online" if running else "offline")
+        self._update_buttons()
+        self._show_status(tr("ui.main.service_stop_failed", error=message), error=True)
+        self._notify_error(tr("ui.main.service_stop_failed", error=message))
+
+    def _reset_status_snapshot(self) -> None:
+        """Сбрасывает сведения об обмене после остановки службы."""
+        self._status_generation += 1
+        self._status_task = False
+        self._status_refresh_pending = False
+        self._status_cache.clear()
+        self._status_details.clear()
+        self._peer_connections = None
+        self._device_stats = None
+        self._folder_needs.clear()
+        self._pending_devices = ()
+        self._pending_folders = ()
+        self._speed_in = None
+        self._speed_out = None
+        self._traffic = None
+        self._last_status_at = None
+        self._sync_active = False
+        self._refresh_requests()
+        self._update_activity()
+        self._update_sync_overview()
+
+    # --- значок в области уведомлений -------------------------------------------
+
+    def _setup_tray(self) -> None:
+        """Создаёт значок и меню трея, если платформа их поддерживает."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon_file = _asset_path("icon.png")
+        icon = QIcon(str(icon_file)) if icon_file is not None else QIcon()
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(tr("ui.tray.tooltip"))
+        menu = QMenu(self)
+        open_action = menu.addAction(tr("ui.tray.open"))
+        open_action.triggered.connect(self.show_from_tray)
+        quit_action = menu.addAction(tr("ui.tray.quit"))
+        quit_action.triggered.connect(self.quit_from_tray)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._tray_activated)
+        tray.show()
+        self._tray = tray
+        self._tray_menu = menu
+        self._tray_open_action = open_action
+        self._tray_quit_action = quit_action
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.setQuitOnLastWindowClosed(False)
+
+    def show_from_tray(self) -> None:
+        """Показывает окно поверх остальных приложений."""
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_from_tray(self) -> None:
+        """Полностью закрывает приложение из меню трея."""
+        self._force_quit = True
+        self.close()
+
+    def _tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_from_tray()
+
+    def _hide_to_tray(self) -> None:
+        """Скрывает окно, оставляя приложение и синхронизацию работать."""
+        self._save_window_state()
+        self.hide()
+        if self._tray is not None and not self._tray_hint_shown:
+            self._tray.showMessage(
+                tr("ui.tray.hidden_title"),
+                tr("ui.tray.hidden_message"),
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+            self._tray_hint_shown = True
+
+    def _ask_close_action(self) -> str:
+        """Спрашивает, свернуть приложение в трей или закрыть полностью."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(tr("ui.close.ask_title"))
+        box.setText(tr("ui.close.ask_text"))
+        tray_button = box.addButton(tr("ui.close.tray"), QMessageBox.ButtonRole.AcceptRole)
+        quit_button = box.addButton(tr("ui.close.quit"), QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(tr("ui.close.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(tray_button)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is tray_button:
+            return "tray"
+        if clicked is quit_button:
+            return "quit"
+        return "cancel"
+
     # --- прочие окна -----------------------------------------------------------
 
     def _settings_saved(self, result: object) -> None:
@@ -2860,6 +3160,12 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self.setWindowTitle(tr("ui.main.title"))
+        if self._tray is not None:
+            self._tray.setToolTip(tr("ui.tray.tooltip"))
+            if self._tray_open_action is not None:
+                self._tray_open_action.setText(tr("ui.tray.open"))
+            if self._tray_quit_action is not None:
+                self._tray_quit_action.setText(tr("ui.tray.quit"))
 
         self.search_edit.blockSignals(True)
         self.status_filter_combo.blockSignals(True)
@@ -3097,6 +3403,21 @@ class MainWindow(QMainWindow):
         )
         self._update_plugin_buttons()
         self._update_requests_buttons()
+        self._update_service_buttons()
+
+    def _update_service_buttons(self) -> None:
+        """Включает кнопки службы по текущему состоянию подключения."""
+        if not hasattr(self, "service_start_button"):
+            return
+        managed = self._syncthing is not None
+        self.service_start_button.setVisible(managed)
+        self.service_stop_button.setVisible(managed)
+        if not managed:
+            return
+        state = self._connection_state
+        busy = self._service_busy
+        self.service_start_button.setEnabled(not busy and state in ("offline", "unknown"))
+        self.service_stop_button.setEnabled(not busy and state in ("online", "starting"))
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -3125,11 +3446,47 @@ class MainWindow(QMainWindow):
         self._place_notifications()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Сохраняет геометрию и снимает обработчик журнала."""
+        """Сворачивает окно в трей или полностью закрывает приложение."""
+        if not self._force_quit and self._tray is not None:
+            mode = self._config.close_mode
+            if mode == "tray":
+                self._hide_to_tray()
+                event.ignore()
+                return
+            if mode == "ask":
+                action = self._ask_close_action()
+                if action == "tray":
+                    self._hide_to_tray()
+                    event.ignore()
+                    return
+                if action != "quit":
+                    event.ignore()
+                    return
+        self._shutdown()
+        super().closeEvent(event)
+
+    def _shutdown(self) -> None:
+        """Останавливает управляемый Syncthing и отпускает ресурсы окна."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._startup_timer.stop()
+        self._activity_timer.stop()
         self._timer.stop()
+        self._status_generation += 1
         self._detach_log_handler()
         self._save_window_state()
-        super().closeEvent(event)
+        if self._tray is not None:
+            self._tray.hide()
+        if self._syncthing is not None:
+            try:
+                self._syncthing.stop()
+            except Exception:  # noqa: BLE001 - закрытие не должно падать из-за службы
+                logger.exception(tr("log.syncthing_process.stop_failed"))
+        if self._tray is not None:
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.quit()
 
     def _save_window_state(self) -> None:
         if self._config_path is None:

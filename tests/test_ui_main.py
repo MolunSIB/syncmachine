@@ -245,6 +245,54 @@ def make_folder(
     )
 
 
+class FakeManager:
+    """Управляемый Syncthing с переключаемым состоянием."""
+
+    def __init__(
+        self,
+        *,
+        running: bool = False,
+        ready: bool = False,
+        startup_timeout: float = 5.0,
+    ) -> None:
+        self.running = running
+        self.ready = ready
+        self.startup_timeout = startup_timeout
+        self.started = 0
+        self.stopped = 0
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def is_ready(self) -> bool:
+        return self.ready
+
+    def start(self, *, wait: bool = True) -> bool:
+        self.started += 1
+        self.running = True
+        self.ready = True
+        return True
+
+    def stop(self, *, graceful: bool = True) -> None:
+        self.stopped += 1
+        self.running = False
+        self.ready = False
+
+
+class FakeTray:
+    """Значок трея без платформенной зависимости."""
+
+    def __init__(self) -> None:
+        self.messages: list[tuple[object, ...]] = []
+        self.hidden = False
+
+    def showMessage(self, *args: object) -> None:
+        self.messages.append(args)
+
+    def hide(self) -> None:
+        self.hidden = True
+
+
 def make_env(
     qtbot: QtBot,
     tmp_path: Path,
@@ -253,6 +301,8 @@ def make_env(
     folder: FolderConfig | None = None,
     client: FakeSyncthing | None = None,
     config: AppConfig | None = None,
+    manager: FakeManager | None = None,
+    activity_refresh_interval_ms: int = 2_000,
 ) -> Env:
     store = PeerStore(tmp_path / "peer_store.json")
     trusted = make_peer(store, "PC-A", DEVICE_A)
@@ -270,7 +320,9 @@ def make_env(
         identity,
         client_factory=lambda _config: fake,
         config_path=tmp_path / "config.json",
+        syncthing_manager=manager,  # type: ignore[arg-type]
         refresh_interval_ms=0,
+        activity_refresh_interval_ms=activity_refresh_interval_ms,
     )
     qtbot.addWidget(window)
     return Env(window, app_config, store, demo, fake, trusted, pending, identity)
@@ -1422,3 +1474,232 @@ def test_pending_device_of_known_peer_can_be_trusted(
         ),
         timeout=5000,
     )
+
+
+def test_managed_startup_waits_for_readiness(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """При старте показывается ожидание, а ошибка не появляется сразу."""
+    manager = FakeManager(running=True, ready=True)
+    env = make_env(qtbot, tmp_path, manager=manager)
+
+    env.window.begin_managed_startup()
+
+    assert env.window._connection_state == "starting"
+    assert env.window.connection_label.text() == tr("ui.main.connection_starting")
+    assert env.window.notifications.count() == 0
+    assert manager.started == 0
+
+    qtbot.waitUntil(lambda: env.window._connection_state == "online", timeout=5000)
+    assert env.window.connection_label.text() == tr("ui.main.connection_online")
+    assert env.window.notifications.count() == 0
+
+
+def test_managed_startup_reports_exited_process(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Завершившийся процесс Syncthing даёт понятную ошибку запуска."""
+    manager = FakeManager(running=False, ready=False)
+    env = make_env(qtbot, tmp_path, manager=manager)
+
+    env.window.begin_managed_startup()
+
+    qtbot.waitUntil(lambda: env.window._connection_state == "offline", timeout=5000)
+    assert env.window.notifications.count() == 1
+    assert env.window.notifications._banners[0].title_label.text() == tr("ui.common.error")
+    assert env.window.notifications._banners[0].message_label.text() == tr(
+        "ui.main.startup_process_exited"
+    )
+
+
+def test_service_buttons_start_and_stop_manager(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Кнопки запускают и останавливают управляемую службу Syncthing."""
+    manager = FakeManager(running=False, ready=True)
+    env = make_env(qtbot, tmp_path, manager=manager)
+    env.window._set_connection("offline")
+
+    assert env.window.service_start_button.isEnabled()
+    assert not env.window.service_stop_button.isEnabled()
+
+    env.window.start_service()
+
+    qtbot.waitUntil(lambda: manager.started == 1, timeout=5000)
+    qtbot.waitUntil(lambda: env.window._connection_state == "online", timeout=5000)
+
+    env.window.stop_service()
+
+    qtbot.waitUntil(lambda: manager.stopped == 1, timeout=5000)
+    qtbot.waitUntil(lambda: env.window._connection_state == "offline", timeout=5000)
+
+
+def test_service_buttons_hidden_without_manager(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Без управляемого Syncthing кнопки службы не показываются."""
+    env = make_env(qtbot, tmp_path)
+
+    assert env.window.service_start_button.isHidden()
+    assert env.window.service_stop_button.isHidden()
+
+
+def test_close_mode_tray_hides_without_stopping(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """В режиме трея окно скрывается, а служба продолжает работать."""
+    manager = FakeManager(running=True, ready=True)
+    env = make_env(
+        qtbot,
+        tmp_path,
+        manager=manager,
+        config=AppConfig(close_mode="tray"),
+    )
+    tray = FakeTray()
+    env.window._tray = tray  # type: ignore[assignment]
+    env.window.show()
+
+    env.window.close()
+
+    assert env.window.isHidden()
+    assert tray.hidden is False
+    assert len(tray.messages) == 1
+    assert manager.stopped == 0
+
+
+def test_close_mode_quit_stops_manager(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """В режиме полного закрытия служба останавливается."""
+    manager = FakeManager(running=True, ready=True)
+    env = make_env(
+        qtbot,
+        tmp_path,
+        manager=manager,
+        config=AppConfig(close_mode="quit"),
+    )
+    tray = FakeTray()
+    env.window._tray = tray  # type: ignore[assignment]
+    env.window.show()
+
+    env.window.close()
+
+    assert manager.stopped == 1
+    assert tray.hidden is True
+
+
+def test_close_mode_ask_can_hide_to_tray(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ответ «свернуть в трей» скрывает окно и не останавливает службу."""
+    manager = FakeManager(running=True, ready=True)
+    env = make_env(
+        qtbot,
+        tmp_path,
+        manager=manager,
+        config=AppConfig(close_mode="ask"),
+    )
+    tray = FakeTray()
+    env.window._tray = tray  # type: ignore[assignment]
+    env.window.show()
+    monkeypatch.setattr(env.window, "_ask_close_action", lambda: "tray")
+
+    env.window.close()
+
+    assert env.window.isHidden()
+    assert manager.stopped == 0
+
+
+def test_close_mode_ask_can_quit(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ответ «закрыть приложение» останавливает службу."""
+    manager = FakeManager(running=True, ready=True)
+    env = make_env(
+        qtbot,
+        tmp_path,
+        manager=manager,
+        config=AppConfig(close_mode="ask"),
+    )
+    env.window._tray = FakeTray()  # type: ignore[assignment]
+    env.window.show()
+    monkeypatch.setattr(env.window, "_ask_close_action", lambda: "quit")
+
+    env.window.close()
+
+    assert manager.stopped == 1
+
+
+def test_close_mode_ask_cancel_keeps_running(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отмена в вопросе о закрытии оставляет окно и службу как есть."""
+    manager = FakeManager(running=True, ready=True)
+    env = make_env(
+        qtbot,
+        tmp_path,
+        manager=manager,
+        config=AppConfig(close_mode="ask"),
+    )
+    env.window._tray = FakeTray()  # type: ignore[assignment]
+    env.window.show()
+    monkeypatch.setattr(env.window, "_ask_close_action", lambda: "cancel")
+
+    env.window.close()
+
+    assert not env.window.isHidden()
+    assert manager.stopped == 0
+
+
+def test_activity_timer_refreshes_while_visible(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Открытый раздел синхронизации обновляется автоматически."""
+    env = make_env(qtbot, tmp_path, activity_refresh_interval_ms=30)
+    calls: list[bool] = []
+    monkeypatch.setattr(env.window, "refresh_statuses", lambda: calls.append(True))
+    assert not env.window._activity_timer.isActive()
+
+    env.window.show_section("activity")
+
+    qtbot.waitUntil(lambda: len(calls) >= 1, timeout=2000)
+    assert env.window._activity_timer.isActive()
+
+    env.window.show_section("folders")
+
+    assert not env.window._activity_timer.isActive()
+
+
+def test_activity_refresh_interval_is_at_most_two_seconds(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Период автообновления синхронизации не превышает двух секунд."""
+    env = make_env(qtbot, tmp_path)
+
+    assert env.window._activity_timer.interval() == 2000

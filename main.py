@@ -128,6 +128,7 @@ def build_app(
         config_path=paths.config_path(),
         syncmeta_root=Path(config.syncmeta_dir).expanduser() if config.syncmeta_dir else None,
         bootstrap_config=bootstrap_config,
+        syncthing_manager=syncthing_manager,
     )
     window.report_plugin_failures(registry.failures)
     return AppContext(
@@ -193,7 +194,11 @@ def run(
         return 1
 
     context.window.show()
-    context.window.reconcile_startup()
+    begin_startup = getattr(context.window, "begin_managed_startup", None)
+    if syncthing_manager is not None and callable(begin_startup):
+        begin_startup()
+    else:
+        context.window.reconcile_startup()
     try:
         return app.exec()
     finally:

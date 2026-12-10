@@ -124,6 +124,8 @@ def test_command_uses_managed_home(tmp_path: Path) -> None:
     assert command[1] == "serve"
     assert f"--home={tmp_path}" in command
     assert "--no-browser" in command
+    assert "--no-restart" in command
+    assert "--no-upgrade" in command
     assert "--gui-address=127.0.0.1:8384" in command
 
 
@@ -323,6 +325,49 @@ def test_wait_until_ready_stops_when_process_exits(
     manager._process = FakeProcess(returncode=1)
 
     assert manager._wait_until_ready(manager._settings, timeout=1) is False  # type: ignore[arg-type]
+
+
+def test_is_ready_checks_health_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Быстрая проверка готовности не ждёт и читает health один раз."""
+    write_config(tmp_path)
+    manager = SyncthingManager(tmp_path, tmp_path / "syncthing.exe")
+    manager._settings = parse_config(tmp_path / "config.xml")
+    calls: list[str] = []
+
+    def get(url: str, timeout: float) -> object:
+        calls.append(url)
+        return type("Response", (), {"status_code": 200})()
+
+    monkeypatch.setattr(syncthing_manager.requests, "get", get)
+
+    assert manager.is_ready() is True
+    assert calls == ["http://127.0.0.1:9000/rest/noauth/health"]
+
+
+def test_is_ready_is_false_when_process_exited(tmp_path: Path) -> None:
+    """Завершившийся процесс не считается готовым."""
+    write_config(tmp_path)
+    manager = SyncthingManager(tmp_path, tmp_path / "syncthing.exe")
+    manager._settings = parse_config(tmp_path / "config.xml")
+    manager._process = FakeProcess(returncode=1)
+
+    assert manager.is_ready() is False
+
+
+def test_is_ready_is_false_without_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Сетевая ошибка означает, что сервис ещё не готов."""
+    write_config(tmp_path)
+    manager = SyncthingManager(tmp_path, tmp_path / "syncthing.exe")
+    manager._settings = parse_config(tmp_path / "config.xml")
+
+    def get(url: str, timeout: float) -> object:
+        raise syncthing_manager.requests.ConnectionError("offline")
+
+    monkeypatch.setattr(syncthing_manager.requests, "get", get)
+
+    assert manager.is_ready() is False
 
 
 def test_stop_uses_api_and_terminates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

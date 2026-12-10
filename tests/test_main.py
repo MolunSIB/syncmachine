@@ -156,12 +156,16 @@ class FakeWindow:
     def __init__(self) -> None:
         self.shown = False
         self.reconciled = False
+        self.managed_started = False
 
     def show(self) -> None:
         self.shown = True
 
     def reconcile_startup(self) -> None:
         self.reconciled = True
+
+    def begin_managed_startup(self) -> None:
+        self.managed_started = True
 
 
 class FakeApp:
@@ -422,3 +426,18 @@ def test_run_stops_managed_syncthing(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert code == 3
     assert stopped == [True]
+
+
+def test_run_waits_for_managed_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """При управляемом Syncthing окно ждёт готовности, а не сверяется сразу."""
+    window = FakeWindow()
+    context = SimpleNamespace(window=window)
+    manager = SimpleNamespace(stop=lambda: None)
+    monkeypatch.setattr(main_module, "build_app", lambda app, **kwargs: context)
+
+    code = run(FakeApp(), syncthing_manager=manager)  # type: ignore[arg-type]
+
+    assert code == 0
+    assert window.shown
+    assert window.managed_started
+    assert not window.reconciled

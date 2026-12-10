@@ -205,6 +205,18 @@ def test_form_collects_ui_preferences(qtbot: QtBot) -> None:
     assert updated.last_section == "log"
 
 
+def test_form_collects_close_mode(qtbot: QtBot) -> None:
+    """Режим закрытия окна показывается и сохраняется формой."""
+    form = make_form(AppConfig(close_mode="ask"))
+    qtbot.addWidget(form)
+
+    assert form.close_mode_combo.currentData() == "ask"
+
+    form.close_mode_combo.setCurrentIndex(form.close_mode_combo.findData("tray"))
+
+    assert form.collect_config().close_mode == "tray"
+
+
 def test_form_collects_unsigned_plugin_setting(qtbot: QtBot) -> None:
     """Форма показывает и сохраняет разрешение неподписанных плагинов."""
     form = make_form(AppConfig(allow_unsigned_plugins=True))
