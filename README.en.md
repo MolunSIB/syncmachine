@@ -6,19 +6,23 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.8** — the Windows `.exe` is ready; the Linux build is
+> Status: **version 0.1.9** — the Windows `.exe` is ready; the Linux build is
 > not published in this release, but the build tools are preserved. Notifications
 > appear as compact toasts over the window without moving the layout. The Sync
 > page shows speed, progress and current files, and synchronization can be paused
-> globally or per folder. The Peers page accepts incoming device and folder
+> globally or per folder; the open page refreshes itself at least every two
+> seconds. The Peers page accepts incoming device and folder
 > invitations, shows which peer added you and lets you answer with trust right
-> away. Peer nicknames are visible in the folder list and in Sync panel tooltips,
-> while the log adds folder names and peer names next to their IDs. The data
+> away. The folder dialog shows exactly whom access is granted to, and peer
+> nicknames also appear in Sync panel tooltips, while the log adds folder names
+> and peer names next to their IDs. The data
 > directory can be chosen in settings or switched to portable mode next to the
 > program; missing files and managed Syncthing are restored automatically at
-> startup. The first-run wizard chooses directories and how Syncthing is
-> installed, and the application starts and stops managed Syncthing by itself.
-> Folders have local “two-way”, “send only” and “receive only” modes, file
+> startup. On launch the application waits for Syncthing to become ready and
+> shows its state; start and stop buttons sit next to the status, and the process
+> started by the application is stopped on exit. The window can be closed to the
+> tray: settings choose between quitting, hiding to the tray, or asking every
+> time. Folders have local “two-way”, “send only” and “receive only” modes, file
 > versioning, version history with restore, and conflict copy resolution
 > provided by Syncthing.
 
@@ -192,6 +196,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 21 | Sync overview, peer management on the Peers page, single settings entry (`0.1.6`) | done |
 | 22 | Compact notifications, stable tables, pause and sync details, incoming invitations (`0.1.7`) | done |
 | 23 | Data directory and portable mode, file and Syncthing recovery, peer names in the log, trust reply to requests (`0.1.8`) | done |
+| 24 | Peer names in the folder dialog, Syncthing startup wait and controls, tray, sync auto-refresh (`0.1.9`) | done |
 
 ## How Syncthing works
 
