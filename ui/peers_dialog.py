@@ -37,7 +37,8 @@ from core.invite import Invite, decode_invite, encode_invite
 from core.peer_store import Peer, PeerStatus, PeerStore
 from core.sync_engine import SyncthingClient
 from ui.async_task import TaskRunner
-from ui.table_sizing import configure_table_sizing
+from ui.notifications import confirm
+from ui.table_sizing import configure_table_sizing, fit_table_columns
 
 _STATUS_KEYS = {
     PeerStatus.PENDING: "ui.peer_status.pending",
@@ -71,6 +72,7 @@ class PeersPanel(QWidget):
     """Таблица известных пиров и решения по доверию."""
 
     changed = Signal()
+    removed = Signal(object)
 
     def __init__(
         self,
@@ -89,6 +91,8 @@ class PeersPanel(QWidget):
         self._runner = TaskRunner(self)
         self._connections: dict[str, bool] | None = None
         self._busy = False
+        self._columns_user_sized = False
+        self._fitting_columns = False
 
         self.table = QTableWidget(0, 7, self)
         self.table.setHorizontalHeaderLabels(
@@ -107,9 +111,10 @@ class PeersPanel(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         configure_table_sizing(
             self.table,
-            stretch_column=4,
-            widths={0: 160, 1: 160, 2: 150, 3: 120, 5: 100, 6: 150},
+            widths={0: 160, 1: 160, 2: 150, 3: 120, 4: 220, 5: 100, 6: 150},
+            minimum_section=64,
         )
+        self.table.horizontalHeader().sectionResized.connect(self._column_resized)
         self.table.itemDoubleClicked.connect(self._on_double_click)
         self.table.itemSelectionChanged.connect(self._update_actions)
 
@@ -117,16 +122,19 @@ class PeersPanel(QWidget):
         self.reject_button = QPushButton(tr("ui.peers.reject"), self)
         self.revoke_button = QPushButton(tr("ui.peers.revoke"), self)
         self.rename_button = QPushButton(tr("ui.peers.rename"), self)
+        self.remove_button = QPushButton(tr("ui.peers.remove"), self)
         self.invite_button = QPushButton(tr("ui.peers.invite"), self)
         self.add_button = QPushButton(tr("ui.peers.add_by_code"), self)
         self.trust_button.setToolTip(tr("ui.peers.trust_hint"))
         self.reject_button.setToolTip(tr("ui.peers.reject_hint"))
         self.revoke_button.setToolTip(tr("ui.peers.revoke_hint"))
         self.rename_button.setToolTip(tr("ui.peers.rename_hint_button"))
+        self.remove_button.setToolTip(tr("ui.peers.remove_hint"))
         self.trust_button.clicked.connect(lambda: self._change_status("trust"))
         self.reject_button.clicked.connect(lambda: self._change_status("reject"))
         self.revoke_button.clicked.connect(lambda: self._change_status("revoke"))
         self.rename_button.clicked.connect(self._rename_selected)
+        self.remove_button.clicked.connect(self._remove_selected)
         self.invite_button.clicked.connect(self._invite)
         self.add_button.clicked.connect(self._add_by_code)
 
@@ -139,6 +147,7 @@ class PeersPanel(QWidget):
             self.reject_button,
             self.revoke_button,
             self.rename_button,
+            self.remove_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -197,6 +206,7 @@ class PeersPanel(QWidget):
             self.table.setItem(row, 4, device_item)
             self.table.setItem(row, 5, QTableWidgetItem(self._network_text(peer)))
             self.table.setItem(row, 6, QTableWidgetItem(self._direction_text(peer)))
+        self._fit_columns()
         matched = False
         if selected is not None:
             for row, peer in enumerate(peers):
@@ -224,6 +234,22 @@ class PeersPanel(QWidget):
         value = item.data(Qt.ItemDataRole.UserRole)
         return value if isinstance(value, str) else item.text()
 
+    def _column_resized(self, *_args: object) -> None:
+        """Запоминает, что пользователь сам выставил ширину столбцов."""
+        if not self._fitting_columns:
+            self._columns_user_sized = True
+
+    def _fit_columns(self) -> None:
+        """Подбирает ширину столбцов, пока пользователь её не менял."""
+        if self._columns_user_sized:
+            return
+        self._fitting_columns = True
+        try:
+            fit_table_columns(self.table, minimum=64, maximum=420)
+            self.table.setColumnWidth(3, max(self.table.columnWidth(3), 120))
+        finally:
+            self._fitting_columns = False
+
     def _update_actions(self) -> None:
         """Включает только операции, подходящие для состояния выбранного пира."""
         peer = self._store.get(login) if (login := self.selected_login()) else None
@@ -241,6 +267,7 @@ class PeersPanel(QWidget):
             ready and peer is not None and peer.status is PeerStatus.TRUSTED
         )
         self.rename_button.setEnabled(ready)
+        self.remove_button.setEnabled(ready)
 
     def invite_code(self, device_id: str) -> str:
         """Собирает код приглашения для этого узла."""
@@ -357,6 +384,73 @@ class PeersPanel(QWidget):
         self._show_status(tr(key, login=login))
         self.changed.emit()
 
+    def _remove_selected(self) -> None:
+        """Удаляет выбранного пира после подтверждения."""
+        login = self.selected_login()
+        if login is None:
+            self._show_status(tr("ui.peers.select"), error=True)
+            return
+        peer = self._store.get(login)
+        if peer is None:
+            return
+        message = tr(
+            "ui.peers.remove_confirm",
+            name=peer.display_name,
+            login=peer.login,
+        )
+        if not confirm(self, message):
+            return
+        self._set_busy(True)
+        self._runner.run(
+            lambda: self._delete_peer(peer),
+            on_success=self._peer_removed,
+            on_error=self._failed,
+        )
+
+    def _delete_peer(self, peer: Peer) -> tuple[Peer, str | None]:
+        """Убирает устройство из Syncthing и запись о пире из хранилища.
+
+        Если Syncthing недоступен, пир всё равно удаляется локально: иначе
+        пользователь не смог бы убрать ненужную запись без запущенного
+        демона. Предупреждение возвращается в интерфейс отдельно.
+        """
+        warning: str | None = None
+        if peer.syncthing_device_id:
+            try:
+                client = self._client_factory(self._syncthing)
+                remove = getattr(client, "remove_device", None)
+                if callable(remove):
+                    remove(peer.syncthing_device_id)
+            except SyncMachineError as exc:
+                warning = str(exc)
+            except OSError as exc:
+                warning = str(exc)
+        self._store.remove(peer.login)
+        return peer, warning
+
+    def _peer_removed(self, result: object) -> None:
+        self._set_busy(False)
+        peer: Peer | None = None
+        warning: str | None = None
+        if isinstance(result, tuple) and len(result) == 2:
+            candidate, note = result
+            if isinstance(candidate, Peer):
+                peer = candidate
+            if isinstance(note, str) and note:
+                warning = note
+        self.refresh()
+        login = peer.login if peer is not None else ""
+        if warning is not None:
+            self._show_status(
+                tr("ui.peers.removed_with_warning", login=login, error=warning),
+                error=True,
+            )
+        else:
+            self._show_status(tr("ui.peers.removed", login=login))
+        if peer is not None:
+            self.removed.emit(peer)
+        self.changed.emit()
+
     def _invite(self) -> None:
         self._set_busy(True)
         self._show_status(tr("ui.peers.loading"))
@@ -447,6 +541,7 @@ class PeersDialog(QDialog):
         self.reject_button = self.panel.reject_button
         self.revoke_button = self.panel.revoke_button
         self.rename_button = self.panel.rename_button
+        self.remove_button = self.panel.remove_button
         self.invite_button = self.panel.invite_button
         self.add_button = self.panel.add_button
         self.status_label = self.panel.status_label

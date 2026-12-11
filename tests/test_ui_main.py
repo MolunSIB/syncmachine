@@ -650,6 +650,72 @@ def test_selection_fills_checks_and_actions(
     assert not env.window.run_action_button.isEnabled()
 
 
+def test_folder_tabs_show_plugins_and_peers(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Нижняя область содержит вкладки и данные выбранной папки."""
+    env = make_env(qtbot, tmp_path)
+    env.config.upsert_folder(make_folder(tmp_path, peers=(env.trusted.login,)))
+    env.window.refresh_folders()
+    env.window.table.selectRow(0)
+
+    assert env.window.folder_tabs.count() == 6
+    assert env.window.folder_tabs.tabText(0) == tr("ui.checks.title")
+    assert env.window.folder_tabs.tabText(1) == tr("ui.folder_tabs.action")
+    assert env.window.folder_tabs.tabText(3) == tr("ui.folder_tabs.versions")
+    assert env.window.folder_plugins_panel.list.count() == 1
+    assert env.window.folder_plugins_panel.list.item(0).text().startswith("Демо")
+    assert env.window.peers_tab.table.rowCount() == 1
+    assert env.window.peers_tab.table.item(0, 0).text() == "PC-A"
+
+
+def test_notifications_page_shows_count_and_clears(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+) -> None:
+    """Уведомления собираются на отдельной вкладке и не перекрывают окно."""
+    env = make_env(qtbot, tmp_path)
+
+    env.window._notify_error("сломалось")  # type: ignore[attr-defined]
+
+    assert env.window.notifications.count() == 1
+    assert env.window.nav_notifications.text().endswith("(1)")
+    env.window.show_section("notifications")
+    assert env.window.stack.currentWidget() is env.window.notifications_page
+    assert env.window.notifications._banners[0].message_label.text() == "сломалось"
+
+    env.window.notifications_clear_button.click()
+
+    assert env.window.notifications.count() == 0
+    assert env.window.nav_notifications.text() == tr("ui.main.nav_notifications")
+
+
+def test_peer_removal_clears_folder_links(
+    qtbot: QtBot,
+    tmp_path: Path,
+    app_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Удаление пира на вкладке «Пиры» убирает его из папок."""
+    env = make_env(qtbot, tmp_path)
+    env.config.upsert_folder(make_folder(tmp_path, peers=(env.trusted.login,)))
+    env.window.refresh_folders()
+    monkeypatch.setattr("ui.peers_dialog.confirm", lambda *args, **kwargs: True)
+    panel = env.window.peers_panel
+    for row in range(panel.table.rowCount()):
+        item = panel.table.item(row, 1)
+        if item is not None and item.text() == env.trusted.login:
+            panel.table.selectRow(row)
+            break
+    panel.remove_button.click()
+
+    qtbot.waitUntil(lambda: env.store.get(env.trusted.login) is None, timeout=5000)
+    qtbot.waitUntil(lambda: env.config.folders[0].peers == (), timeout=5000)
+
+
 def test_run_checks_ok(qtbot: QtBot, tmp_path: Path, app_home: Path) -> None:
     """Успешные проверки показываются в результатах."""
     env = make_env(qtbot, tmp_path, folder=make_folder(tmp_path))

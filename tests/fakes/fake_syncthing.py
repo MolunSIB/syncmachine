@@ -194,4 +194,9 @@ class FakeSyncthing:
                 return FakeResponse(404, {"error": "no such device"})
             device.update(body or {})
             return FakeResponse(200)
+        if method == "DELETE":
+            if device_id not in self.devices:
+                return FakeResponse(404, {"error": "no such device"})
+            del self.devices[device_id]
+            return FakeResponse(200)
         return FakeResponse(405, {"error": "method not allowed"})

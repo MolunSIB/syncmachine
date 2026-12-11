@@ -27,11 +27,15 @@ class FakeClient:
     def __init__(self, device_id: str = DEVICE_LOCAL, error: str | None = None) -> None:
         self._device_id = device_id
         self._error = error
+        self.removed: list[str] = []
 
     def my_device_id(self) -> str:
         if self._error is not None:
             raise SyncEngineError(self._error)
         return self._device_id
+
+    def remove_device(self, device_id: str) -> None:
+        self.removed.append(device_id)
 
 
 def add_peer(
@@ -202,6 +206,47 @@ def test_action_without_selection(qtbot: QtBot, tmp_path: Path) -> None:
     assert not dialog.reject_button.isEnabled()
     assert not dialog.revoke_button.isEnabled()
     assert not dialog.rename_button.isEnabled()
+
+
+def test_remove_selected_peer(
+    qtbot: QtBot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Удаление пира убирает запись и устройство из Syncthing."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    peer, _ = add_peer(store, "PC-A", DEVICE_A, trusted=True)
+    fake = FakeClient()
+    dialog = make_dialog(store, client=fake)
+    qtbot.addWidget(dialog)
+    monkeypatch.setattr("ui.peers_dialog.confirm", lambda *args, **kwargs: True)
+
+    dialog.table.selectRow(find_row(dialog, peer.login))
+    dialog.remove_button.click()
+
+    qtbot.waitUntil(lambda: store.get(peer.login) is None, timeout=5000)
+    qtbot.waitUntil(lambda: dialog.table.rowCount() == 0, timeout=5000)
+    assert fake.removed == [DEVICE_A]
+    assert store.peers() == []
+
+
+def test_remove_peer_can_be_cancelled(
+    qtbot: QtBot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Отказ от подтверждения оставляет пира на месте."""
+    store = PeerStore(tmp_path / "peer_store.json")
+    peer, _ = add_peer(store, "PC-A", DEVICE_A, trusted=True)
+    dialog = make_dialog(store)
+    qtbot.addWidget(dialog)
+    monkeypatch.setattr("ui.peers_dialog.confirm", lambda *args, **kwargs: False)
+
+    dialog.table.selectRow(find_row(dialog, peer.login))
+    dialog.remove_button.click()
+
+    assert store.get(peer.login) is not None
+    assert dialog.table.rowCount() == 1
 
 
 def test_invite_code_contains_local_identity(qtbot: QtBot, tmp_path: Path) -> None:

@@ -131,13 +131,22 @@ class NotificationStack(QWidget):
 
     layout_changed = Signal()
 
-    def __init__(self, parent: QWidget | None = None, *, max_visible: int = 4) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        max_visible: int = 4,
+        auto_dismiss: bool = True,
+        max_width: int | None = 440,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("notificationStack")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        self.setMaximumWidth(440)
+        if max_width is not None:
+            self.setMaximumWidth(max_width)
         self._max_visible = max(1, max_visible)
+        self._auto_dismiss = auto_dismiss
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(6)
@@ -157,20 +166,19 @@ class NotificationStack(QWidget):
         timeout_ms: int | None = None,
     ) -> NotificationBanner:
         """Добавляет уведомление и возвращает его виджет."""
+        if self._auto_dismiss:
+            timeout = (
+                timeout_ms
+                if timeout_ms is not None
+                else (0 if actions else _DEFAULT_TIMEOUT_MS.get(severity, 4500))
+            )
+        else:
+            timeout = 0
         for existing in self._banners:
             if existing.title_label.text() == title and existing.message_label.text() == message:
-                existing.restart_timeout(
-                    timeout_ms
-                    if timeout_ms is not None
-                    else (0 if existing.has_actions else _DEFAULT_TIMEOUT_MS.get(severity, 4500))
-                )
+                existing.restart_timeout(timeout)
                 return existing
 
-        timeout = (
-            timeout_ms
-            if timeout_ms is not None
-            else (0 if actions else _DEFAULT_TIMEOUT_MS.get(severity, 4500))
-        )
         banner = NotificationBanner(
             title,
             message,

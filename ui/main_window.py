@@ -27,7 +27,6 @@ from PySide6.QtGui import (
     QDropEvent,
     QIcon,
     QKeySequence,
-    QResizeEvent,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -48,6 +47,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
@@ -107,13 +107,14 @@ from core.versions import FileVersion, VersionScanReport, scan_versions
 from ui.async_task import TaskRunner
 from ui.conflicts_dialog import ConflictDialog
 from ui.folder_dialog import FolderDialog, folder_mode_label, versioning_summary
+from ui.folder_panels import FolderPeersPanel, FolderPluginsPanel
 from ui.formatting import format_bytes
 from ui.notifications import NotificationStack, confirm
 from ui.peers_dialog import PeersPanel
 from ui.settings_drawer import SettingsDrawer
 from ui.sync_activity import SyncActivityPanel
 from ui.sync_overview import SyncOverview
-from ui.table_sizing import configure_table_sizing
+from ui.table_sizing import configure_table_sizing, fit_table_columns
 from ui.theme import build_stylesheet, resolve_theme, status_color
 from ui.versions_dialog import VersionsDialog
 
@@ -136,8 +137,15 @@ _STATUS_ORDER = {
     "unknown": 4,
 }
 
-_SECTIONS = ("folders", "peers", "plugins", "log", "activity")
-_SECTION_INDEX = {"folders": 0, "peers": 1, "plugins": 2, "log": 3, "activity": 4}
+_SECTIONS = ("folders", "peers", "plugins", "log", "activity", "notifications")
+_SECTION_INDEX = {
+    "folders": 0,
+    "peers": 1,
+    "plugins": 2,
+    "log": 3,
+    "activity": 4,
+    "notifications": 5,
+}
 
 
 def _device_key(device_id: str) -> str:
@@ -288,6 +296,8 @@ class MainWindow(QMainWindow):
         self._status_refresh_pending = False
         self._conflict_task = False
         self._version_task = False
+        self._folder_versions_task = False
+        self._folder_versions_folder: str | None = None
         self._last_status_error: str | None = None
         self._checks_available = False
         self._actions_available = False
@@ -323,6 +333,8 @@ class MainWindow(QMainWindow):
         self._tray_open_action: QAction | None = None
         self._tray_quit_action: QAction | None = None
         self._tray_hint_shown = False
+        self._folder_columns_user_sized = False
+        self._fitting_columns = False
 
         self.setWindowTitle(tr("ui.main.title"))
         self.resize(1120, 760)
@@ -384,19 +396,20 @@ class MainWindow(QMainWindow):
         self.plugins_page = self._build_plugins_page()
         self.log_page = self._build_log_page()
         self.activity_page = self._build_activity_page()
+        self.notifications_page = self._build_notifications_page()
         for page in (
             self.folders_page,
             self.peers_page,
             self.plugins_page,
             self.log_page,
             self.activity_page,
+            self.notifications_page,
         ):
             self.stack.addWidget(page)
         content_layout.addWidget(self.stack, 1)
         outer.addWidget(content, 1)
 
-        self.notifications = NotificationStack(central)
-        self.notifications.layout_changed.connect(self._place_notifications)
+        self.notifications.layout_changed.connect(self._update_notification_badge)
 
         self.drawer = SettingsDrawer(
             self._config,
@@ -415,33 +428,64 @@ class MainWindow(QMainWindow):
         self.status_label.setWordWrap(True)
         self.statusBar().addWidget(self.status_label, 1)
 
+        self._update_notification_badge()
         self._update_buttons()
-        self._place_notifications()
 
-    def _place_notifications(self) -> None:
-        """Ставит стопку уведомлений поверх содержимого, не сдвигая его."""
-        central = self.centralWidget()
-        if central is None or not hasattr(self, "notifications"):
+    def _build_notifications_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        header = QHBoxLayout()
+        title = QLabel(tr("ui.main.notifications"), page)
+        title.setObjectName("pageTitle")
+        self.notifications_count_label = QLabel("", page)
+        self.notifications_count_label.setObjectName("chip")
+        self.notifications_clear_button = QPushButton(tr("ui.notifications.clear"), page)
+        self.notifications_clear_button.clicked.connect(self._clear_notifications)
+        header.addWidget(title)
+        header.addSpacing(12)
+        header.addWidget(self.notifications_count_label)
+        header.addStretch(1)
+        header.addWidget(self.notifications_clear_button)
+        layout.addLayout(header)
+
+        hint = QLabel(tr("ui.notifications.hint"), page)
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.notifications_scroll = QScrollArea(page)
+        self.notifications_scroll.setWidgetResizable(True)
+        self.notifications_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.notifications = NotificationStack(
+            self.notifications_scroll,
+            max_visible=200,
+            auto_dismiss=False,
+            max_width=None,
+        )
+        self.notifications_scroll.setWidget(self.notifications)
+        layout.addWidget(self.notifications_scroll, 1)
+        return page
+
+    def _update_notification_badge(self) -> None:
+        """Обновляет число уведомлений рядом с пунктом бокового меню."""
+        if not hasattr(self, "notifications"):
             return
-        if self.notifications.count() == 0:
-            self.notifications.setVisible(False)
-            return
-        self.notifications.setVisible(True)
-        margin = 16
-        available = max(200, central.width() - 2 * margin)
-        width = min(400, available)
-        self.notifications.setFixedWidth(width)
-        layout = self.notifications.layout()
-        if layout is not None:
-            layout.activate()
-        hint_height = self.notifications.sizeHint().height()
-        if hint_height <= 0 and layout is not None:
-            hint_height = layout.sizeHint().height()
-        height = max(60, min(hint_height, max(60, central.height() - 2 * margin)))
-        x = max(margin, central.width() - width - margin)
-        y = max(margin, central.height() - height - margin)
-        self.notifications.setGeometry(x, y, width, height)
-        self.notifications.raise_()
+        count = self.notifications.count()
+        base = tr("ui.main.nav_notifications")
+        if hasattr(self, "nav_notifications"):
+            self.nav_notifications.setText(f"{base} ({count})" if count else base)
+        if hasattr(self, "notifications_count_label"):
+            self.notifications_count_label.setText(
+                tr("ui.notifications.count", count=count) if count else tr("ui.notifications.empty")
+            )
+        if hasattr(self, "notifications_clear_button"):
+            self.notifications_clear_button.setEnabled(count > 0)
+
+    def _clear_notifications(self) -> None:
+        """Убирает все уведомления из списка."""
+        self.notifications.clear()
 
     def _build_sidebar(self, parent: QWidget) -> QFrame:
         sidebar = QFrame(parent)
@@ -462,12 +506,18 @@ class MainWindow(QMainWindow):
 
         self.nav_folders = self._nav_button(sidebar, tr("ui.main.nav_folders"), "folders")
         self.nav_activity = self._nav_button(sidebar, tr("ui.main.nav_activity"), "activity")
+        self.nav_notifications = self._nav_button(
+            sidebar,
+            tr("ui.main.nav_notifications"),
+            "notifications",
+        )
         self.nav_peers = self._nav_button(sidebar, tr("ui.main.nav_peers"), "peers")
         self.nav_plugins = self._nav_button(sidebar, tr("ui.main.nav_plugins"), "plugins")
         self.nav_log = self._nav_button(sidebar, tr("ui.main.nav_log"), "log")
         for button in (
             self.nav_folders,
             self.nav_activity,
+            self.nav_notifications,
             self.nav_peers,
             self.nav_plugins,
             self.nav_log,
@@ -615,42 +665,104 @@ class MainWindow(QMainWindow):
         self.table.setAlternatingRowColors(True)
         configure_table_sizing(
             self.table,
-            stretch_column=1,
-            widths={0: 160, 2: 130, 3: 110, 4: 100, 5: 100, 6: 140},
+            widths={0: 160, 1: 220, 2: 130, 3: 110, 4: 130, 5: 100, 6: 140},
+            minimum_section=70,
         )
+        self.table.horizontalHeader().sectionResized.connect(self._folder_column_resized)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.itemDoubleClicked.connect(lambda _item: self.edit_folder())
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_menu)
         layout.addWidget(self.table, 4)
 
-        middle = QHBoxLayout()
-        checks_group = QGroupBox(tr("ui.checks.title"), page)
-        checks_layout = QVBoxLayout(checks_group)
-        self.checks_list = QListWidget(checks_group)
-        self.run_checks_button = QPushButton(tr("ui.checks.run"), checks_group)
+        self.folder_tabs = QTabWidget(page)
+
+        checks_tab = QWidget(self.folder_tabs)
+        checks_layout = QVBoxLayout(checks_tab)
+        checks_layout.setContentsMargins(0, 6, 0, 0)
+        self.checks_list = QListWidget(checks_tab)
+        self.run_checks_button = QPushButton(tr("ui.checks.run"), checks_tab)
         self.run_checks_button.clicked.connect(self.run_checks)
         checks_layout.addWidget(self.checks_list, 1)
         checks_layout.addWidget(self.run_checks_button)
+        self.folder_tabs.addTab(checks_tab, tr("ui.checks.title"))
 
-        actions_group = QGroupBox(tr("ui.actions.title"), page)
-        actions_layout = QVBoxLayout(actions_group)
-        self.actions_list = QListWidget(actions_group)
+        action_tab = QWidget(self.folder_tabs)
+        actions_layout = QVBoxLayout(action_tab)
+        actions_layout.setContentsMargins(0, 6, 0, 0)
+        self.actions_list = QListWidget(action_tab)
         self.actions_list.itemSelectionChanged.connect(self._update_buttons)
-        self.run_action_button = QPushButton(tr("ui.actions.run"), actions_group)
+        self.run_action_button = QPushButton(tr("ui.actions.run"), action_tab)
         self.run_action_button.clicked.connect(self.run_action)
         actions_layout.addWidget(self.actions_list, 1)
         actions_layout.addWidget(self.run_action_button)
+        self.folder_tabs.addTab(action_tab, tr("ui.folder_tabs.action"))
 
-        middle.addWidget(checks_group, 1)
-        middle.addWidget(actions_group, 1)
-        layout.addLayout(middle, 3)
-
-        results_group = QGroupBox(tr("ui.main.results"), page)
-        results_layout = QVBoxLayout(results_group)
-        self.results_list = QListWidget(results_group)
+        results_tab = QWidget(self.folder_tabs)
+        results_layout = QVBoxLayout(results_tab)
+        results_layout.setContentsMargins(0, 6, 0, 0)
+        self.results_list = QListWidget(results_tab)
         results_layout.addWidget(self.results_list)
-        layout.addWidget(results_group, 2)
+        self.folder_tabs.addTab(results_tab, tr("ui.main.results"))
+
+        self.versions_tab = QWidget(self.folder_tabs)
+        versions_layout = QVBoxLayout(self.versions_tab)
+        versions_layout.setContentsMargins(0, 6, 0, 0)
+        versions_hint = QLabel(tr("ui.folder_versions.hint"), self.versions_tab)
+        versions_hint.setObjectName("hint")
+        versions_hint.setWordWrap(True)
+        self.folder_versions_list = QListWidget(self.versions_tab)
+        self.folder_versions_list.itemDoubleClicked.connect(
+            lambda _item: self.open_versions(self.selected_folder_id())
+        )
+        self.folder_versions_status = QLabel("", self.versions_tab)
+        self.folder_versions_status.setWordWrap(True)
+        self.folder_versions_refresh_button = QPushButton(
+            tr("ui.folder_versions.refresh"),
+            self.versions_tab,
+        )
+        self.folder_versions_refresh_button.clicked.connect(
+            lambda: self._ensure_folder_versions(force=True)
+        )
+        self.folder_versions_open_button = QPushButton(
+            tr("ui.folder_versions.open"),
+            self.versions_tab,
+        )
+        self.folder_versions_open_button.clicked.connect(
+            lambda: self.open_versions(self.selected_folder_id())
+        )
+        versions_buttons = QHBoxLayout()
+        versions_buttons.addWidget(self.folder_versions_refresh_button)
+        versions_buttons.addWidget(self.folder_versions_open_button)
+        versions_buttons.addStretch(1)
+        versions_layout.addWidget(versions_hint)
+        versions_layout.addWidget(self.folder_versions_list, 1)
+        versions_layout.addWidget(self.folder_versions_status)
+        versions_layout.addLayout(versions_buttons)
+        self._versions_tab_index = self.folder_tabs.addTab(
+            self.versions_tab,
+            tr("ui.folder_tabs.versions"),
+        )
+
+        self.peers_tab = FolderPeersPanel(self.folder_tabs)
+        self._peers_tab_index = self.folder_tabs.addTab(
+            self.peers_tab,
+            tr("ui.folder_tabs.peers"),
+        )
+
+        self.plugins_tab = QWidget(self.folder_tabs)
+        plugins_layout = QVBoxLayout(self.plugins_tab)
+        plugins_layout.setContentsMargins(0, 6, 0, 0)
+        self.folder_plugins_hint = QLabel(tr("ui.folder_plugins.hint"), self.plugins_tab)
+        self.folder_plugins_hint.setObjectName("hint")
+        self.folder_plugins_hint.setWordWrap(True)
+        self.folder_plugins_panel = FolderPluginsPanel(self.plugins_tab)
+        plugins_layout.addWidget(self.folder_plugins_hint)
+        plugins_layout.addWidget(self.folder_plugins_panel, 1)
+        self.folder_tabs.addTab(self.plugins_tab, tr("ui.folder_tabs.plugins"))
+
+        self.folder_tabs.currentChanged.connect(self._folder_tab_changed)
+        layout.addWidget(self.folder_tabs, 3)
         return page
 
     def _build_peers_page(self) -> QWidget:
@@ -716,6 +828,7 @@ class MainWindow(QMainWindow):
             client_factory=self._client_factory,
         )
         self.peers_panel.changed.connect(self._peers_changed)
+        self.peers_panel.removed.connect(self._peer_device_removed)
         layout.addWidget(self.peers_panel, 1)
         return page
 
@@ -933,6 +1046,7 @@ class MainWindow(QMainWindow):
         button = {
             "folders": self.nav_folders,
             "activity": self.nav_activity,
+            "notifications": self.nav_notifications,
             "peers": self.nav_peers,
             "plugins": self.nav_plugins,
             "log": self.nav_log,
@@ -1007,6 +1121,7 @@ class MainWindow(QMainWindow):
             versioning_item.setToolTip(tr("ui.folder.versioning_hint"))
             self.table.setItem(row, 6, versioning_item)
         self.table.blockSignals(False)
+        self._fit_folder_columns()
 
         if selected is not None:
             row = self._row_for(selected)
@@ -1025,6 +1140,22 @@ class MainWindow(QMainWindow):
             self._on_selection_changed()
         else:
             self._update_buttons()
+
+    def _folder_column_resized(self, *_args: object) -> None:
+        """Запоминает, что пользователь сам выставил ширину столбцов."""
+        if not self._fitting_columns:
+            self._folder_columns_user_sized = True
+
+    def _fit_folder_columns(self) -> None:
+        """Подбирает ширину столбцов папок, пока пользователь её не менял."""
+        if self._folder_columns_user_sized:
+            return
+        self._fitting_columns = True
+        try:
+            fit_table_columns(self.table, minimum=70, maximum=420)
+            self.table.setColumnWidth(4, max(self.table.columnWidth(4), 130))
+        finally:
+            self._fitting_columns = False
 
     def _visible_folders(self) -> list[FolderConfig]:
         folders = list(self._config.folders)
@@ -1146,8 +1277,48 @@ class MainWindow(QMainWindow):
 
     def _peers_changed(self) -> None:
         """Обновляет таблицу папок и служебные метаданные после правки пиров."""
+        self._drop_stale_peer_links()
         self.refresh_folders()
         self._ensure_syncmeta()
+
+    def _drop_stale_peer_links(self) -> None:
+        """Убирает из папок ссылки на удалённых пиров.
+
+        Иначе сохранение такой папки упадёт на проверке доверия, хотя пир уже
+        удалён из хранилища. Устройства, принятые напрямую из Syncthing, не
+        трогаем: у них может не быть записи пира.
+        """
+        logins = {peer.login for peer in self._peer_store.peers()}
+        changed = False
+        for folder in tuple(self._config.folders):
+            peers = tuple(login for login in folder.peers if login in logins)
+            if peers == folder.peers:
+                continue
+            self._config.upsert_folder(replace(folder, peers=peers))
+            changed = True
+        if changed:
+            try:
+                save_config(self._config, self._config_path)
+            except SyncMachineError as exc:
+                logger.warning(tr("ui.settings.save_failed", error=exc))
+
+    def _peer_device_removed(self, peer: object) -> None:
+        """Убирает устройство удалённого пира из списков папок приложения."""
+        if not isinstance(peer, Peer) or not peer.syncthing_device_id:
+            return
+        key = _device_key(peer.syncthing_device_id)
+        changed = False
+        for folder in tuple(self._config.folders):
+            remote = tuple(device for device in folder.remote_devices if _device_key(device) != key)
+            if remote == folder.remote_devices:
+                continue
+            self._config.upsert_folder(replace(folder, remote_devices=remote))
+            changed = True
+        if changed:
+            try:
+                save_config(self._config, self._config_path)
+            except SyncMachineError as exc:
+                logger.warning(tr("ui.settings.save_failed", error=exc))
 
     # --- запросы Syncthing ------------------------------------------------------
 
@@ -2091,6 +2262,7 @@ class MainWindow(QMainWindow):
             self.checks_list.addItem(placeholder)
             self.actions_list.addItem(QListWidgetItem(tr("ui.main.no_selection")))
             self.actions_list.item(0).setFlags(Qt.ItemFlag.NoItemFlags)
+            self._refresh_folder_tabs()
             self._update_buttons()
             return
 
@@ -2125,7 +2297,131 @@ class MainWindow(QMainWindow):
             placeholder = QListWidgetItem(tr("ui.main.no_actions"))
             placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
             self.actions_list.addItem(placeholder)
+        self._refresh_folder_tabs()
         self._update_buttons()
+
+    def _folder_tab_changed(self, index: int) -> None:
+        """Догружает данные, которые нужны только на открытой вкладке."""
+        if index == self._versions_tab_index:
+            self._ensure_folder_versions()
+        elif index == self._peers_tab_index:
+            self._update_folder_panels()
+
+    def _refresh_folder_tabs(self) -> None:
+        """Обновляет вкладки пиров, плагинов и версий для выбранной папки."""
+        self._update_folder_panels()
+        self._update_folder_plugins()
+        self._reset_folder_versions()
+        if self.folder_tabs.currentIndex() == self._versions_tab_index:
+            self._ensure_folder_versions()
+
+    def _update_folder_plugins(self) -> None:
+        folder = self.selected_folder()
+        entries: list[tuple[str, str, str]] = []
+        if folder is not None:
+            for plugin_id in folder.plugins:
+                plugin = self._plugins.get(plugin_id)
+                if plugin is None:
+                    entries.append((plugin_id, tr("ui.folder_plugins.missing"), plugin_id))
+                else:
+                    entries.append((plugin.title, "", plugin_id))
+        self.folder_plugins_panel.set_plugins(entries)
+
+    def _update_folder_panels(self) -> None:
+        """Передаёт вкладке пиров состояние подключений и очередь папки."""
+        folder = self.selected_folder()
+        if folder is None:
+            self.peers_tab.set_data(
+                peers=(),
+                connections=None,
+                stats=None,
+                need=None,
+                status=None,
+                speed_in=None,
+                speed_out=None,
+            )
+            return
+        peers: list[tuple[str, str]] = []
+        for login in folder.peers:
+            peer = self._peer_store.get(login)
+            if peer is None or not peer.syncthing_device_id:
+                continue
+            peers.append((peer.display_name, peer.syncthing_device_id))
+        for device_id in folder.remote_devices:
+            name = self._peer_name_for_device(device_id) or device_id
+            peers.append((name, device_id))
+        self.peers_tab.set_data(
+            peers=peers,
+            connections=self._peer_connections,
+            stats=self._device_stats,
+            need=self._folder_needs.get(folder.folder_id),
+            status=self._status_details.get(folder.folder_id),
+            speed_in=self._speed_in,
+            speed_out=self._speed_out,
+        )
+
+    def _reset_folder_versions(self) -> None:
+        self._folder_versions_folder = None
+        self.folder_versions_list.clear()
+        self.folder_versions_status.clear()
+
+    def _ensure_folder_versions(self, *, force: bool = False) -> None:
+        """Ищет версии выбранной папки в фоне, если они ещё не загружены."""
+        folder = self.selected_folder()
+        if folder is None:
+            self._reset_folder_versions()
+            self.folder_versions_status.setText(tr("ui.main.no_selection"))
+            return
+        if not force and self._folder_versions_folder == folder.folder_id:
+            return
+        if self._folder_versions_task:
+            return
+        self._folder_versions_task = True
+        self.folder_versions_status.setText(tr("ui.folder_versions.loading"))
+        selected = (folder,)
+        self._runner.run(
+            lambda: scan_versions(selected),
+            on_success=lambda report: self._folder_versions_ready(folder.folder_id, report),
+            on_error=self._folder_versions_failed,
+        )
+
+    def _folder_versions_ready(self, folder_id: str, result: object) -> None:
+        self._folder_versions_task = False
+        if not isinstance(result, VersionScanReport):
+            self._folder_versions_failed(tr("ui.error.unexpected", error=result))
+            return
+        current = self.selected_folder()
+        if current is None or current.folder_id != folder_id:
+            self._folder_versions_folder = None
+            if self.folder_tabs.currentIndex() == self._versions_tab_index:
+                self._ensure_folder_versions()
+            return
+        self.folder_versions_list.clear()
+        for version in result.versions:
+            text = tr(
+                "ui.folder_versions.line",
+                file=version.original_relative,
+                time=datetime.fromtimestamp(version.version_time).strftime("%Y-%m-%d %H:%M"),
+                size=format_bytes(version.size),
+            )
+            item = QListWidgetItem(text)
+            item.setToolTip(str(version.original_path))
+            self.folder_versions_list.addItem(item)
+        self._folder_versions_folder = folder_id
+        if result.failures:
+            self.folder_versions_status.setText(
+                tr("ui.folder_versions.failed", error="; ".join(result.failures))
+            )
+        elif result.versions:
+            self.folder_versions_status.setText(
+                tr("ui.folder_versions.found", count=len(result.versions))
+            )
+        else:
+            self.folder_versions_status.setText(tr("ui.folder_versions.empty"))
+
+    def _folder_versions_failed(self, message: str) -> None:
+        self._folder_versions_task = False
+        self.folder_versions_status.setText(tr("ui.folder_versions.error", error=message))
 
     def _context(self, folder: FolderConfig, plugin_id: str) -> PluginContext:
         return PluginContext(
@@ -2538,6 +2834,9 @@ class MainWindow(QMainWindow):
             return
         key = "ui.versions.restored" if operation == "restore" else "ui.versions.deleted"
         self._show_status(tr(key, file=version.original_relative))
+        self._folder_versions_folder = None
+        if self.folder_tabs.currentIndex() == self._versions_tab_index:
+            self._ensure_folder_versions(force=True)
 
     # --- статусы Syncthing -----------------------------------------------------
 
@@ -2687,6 +2986,7 @@ class MainWindow(QMainWindow):
         self.refresh_folders(preserve_details=True)
         self._refresh_requests()
         self._update_activity()
+        self._update_folder_panels()
         if not error:
             self._notify_sync_transition(was_syncing)
         self._run_pending_status_refresh()
@@ -2727,6 +3027,7 @@ class MainWindow(QMainWindow):
         self._show_status(message, error=True)
         self._refresh_requests()
         self._update_activity()
+        self._update_folder_panels()
         self._update_sync_overview()
         self._run_pending_status_refresh()
 
@@ -3132,6 +3433,7 @@ class MainWindow(QMainWindow):
         log_level = self.log_level_combo.currentData()
         log_search = self.log_search_edit.text()
         plugin_tab = self.plugins_tabs.currentIndex()
+        folder_tab = self.folder_tabs.currentIndex()
         drawer_open = self.drawer.is_open
 
         self.setUpdatesEnabled(False)
@@ -3157,6 +3459,8 @@ class MainWindow(QMainWindow):
         self._status_generation += 1
         self._status_task = False
         self._status_refresh_pending = False
+        self._folder_versions_task = False
+        self._folder_versions_folder = None
 
         self._build_ui()
         self.setWindowTitle(tr("ui.main.title"))
@@ -3184,6 +3488,7 @@ class MainWindow(QMainWindow):
         self.log_level_combo.blockSignals(False)
         self.log_search_edit.blockSignals(False)
         self.plugins_tabs.setCurrentIndex(plugin_tab)
+        self.folder_tabs.setCurrentIndex(folder_tab)
         if self._log_paused:
             self.log_pause_button.setText(tr("ui.main.log_resume"))
 
@@ -3401,6 +3706,9 @@ class MainWindow(QMainWindow):
             and self._actions_available
             and self.actions_list.currentItem() is not None
         )
+        if hasattr(self, "folder_versions_refresh_button"):
+            self.folder_versions_refresh_button.setEnabled(enabled and has_selection)
+            self.folder_versions_open_button.setEnabled(enabled)
         self._update_plugin_buttons()
         self._update_requests_buttons()
         self._update_service_buttons()
@@ -3439,11 +3747,6 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self._show_status(message, error=True)
         self._notify_error(message)
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        """Переставляет уведомления при изменении размера окна."""
-        super().resizeEvent(event)
-        self._place_notifications()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Сворачивает окно в трей или полностью закрывает приложение."""

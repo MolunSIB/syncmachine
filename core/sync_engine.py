@@ -493,6 +493,30 @@ class SyncthingClient:
             return SyncthingDevice(device_id=normalized, name=name)
         return existing
 
+    def remove_device(self, device_id: str) -> None:
+        """Удаляет устройство из папок и из конфигурации Syncthing.
+
+        Сначала устройство убирается из списков папок: если оставить его там
+        после удаления из конфигурации, Syncthing начнёт ругаться на
+        неизвестный device ID. Отсутствие устройства не считается ошибкой.
+        """
+        normalized = normalize_device_id(device_id)
+        for folder in self.list_folders():
+            remaining = [item for item in folder.devices if normalize_device_id(item) != normalized]
+            if len(remaining) == len(folder.devices) or not remaining:
+                continue
+            self._request(
+                "PATCH",
+                f"/rest/config/folders/{quote(folder.id, safe='')}",
+                json_body={"devices": [{"deviceID": item} for item in remaining]},
+            )
+        self._request(
+            "DELETE",
+            f"/rest/config/devices/{quote(normalized, safe='')}",
+            allow_not_found=True,
+        )
+        logger.info(tr("log.sync.device_removed", device_id=normalized))
+
     def folder_status(self, folder_id: str) -> FolderStatus:
         """Состояние синхронизации папки."""
         _validate_folder_id(folder_id)
