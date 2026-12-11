@@ -1,5 +1,6 @@
 {
   "locale": "en",
+  "name": "English",
   "messages": {
     "context.global_settings": "global settings",
     "context.folder": "folder “{label}”",
@@ -388,9 +389,6 @@
     "plugin.minecraft.log.started": "Minecraft server started, PID {pid}",
     "plugin.minecraft.log.stopped": "Minecraft server stopped",
 
-    "locale.name.ru": "Russian",
-    "locale.name.en": "English",
-
     "ui.common.ok": "OK",
     "ui.common.cancel": "Cancel",
     "ui.common.save": "Save",
@@ -673,6 +671,8 @@
     "ui.settings.api_key": "API key",
     "ui.settings.timeout": "Timeout, s",
     "ui.settings.language": "Language",
+    "ui.settings.locales_dir": "Languages directory",
+    "ui.settings.locales_hint": "The ru.json and en.json files live in this directory and can be edited without rebuilding. To add a language, put a file with its code in the name (for example de.json) here and fill in the name field — it will appear in the list after a restart. Messages from the file override the built-in ones.",
     "ui.settings.syncmeta_dir": "_syncmeta directory",
     "ui.settings.plugins": "Plugins",
     "ui.settings.allow_unsigned": "Allow unsigned plugins",

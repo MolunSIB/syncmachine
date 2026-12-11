@@ -6,10 +6,13 @@ A universal folder synchronizer for multiple computers. Files are transferred by
 **Syncthing**, while the application manages folders, peers, trust and
 extensions. Minecraft is the first plugin, not part of the core.
 
-> Status: **version 0.1.10** — the Windows `.exe` is ready; the Linux build is
+> Status: **version 0.1.11** — the Windows `.exe` is ready; the Linux build is
 > not published in this release, but the build tools are preserved. Notifications
 > live on a dedicated page and their count is shown next to the section name:
-> messages no longer cover the settings and stay until cleared. An unneeded peer
+> messages no longer cover the settings and stay until cleared. The built-in
+> translations are copied to the data directory, where they can be edited
+> without rebuilding, and a new language is added as a single file with its own
+> name in the `name` field. An unneeded peer
 > can be removed together with its Syncthing device. Table columns fit their
 > content and can be resized manually. A selected folder gets a single tabbed
 > area with “Checks”, “Action”, “Results”, “Version list”, “Peers” and “Plugins”;
@@ -42,6 +45,7 @@ extensions. Minecraft is the first plugin, not part of the core.
 - [How Syncthing works](#how-syncthing-works)
 - [Roles](#roles)
 - [Porthole](#porthole)
+- [Interface languages](#interface-languages)
 - [Custom plugins](#custom-plugins)
 - [Architecture decisions](#architecture-decisions)
 - [Windows build](#windows-build)
@@ -204,6 +208,7 @@ vendor/          Syncthing is downloaded before a build and is not in git
 | 23 | Data directory and portable mode, file and Syncthing recovery, peer names in the log, trust reply to requests (`0.1.8`) | done |
 | 24 | Peer names in the folder dialog, Syncthing startup wait and controls, tray, sync auto-refresh (`0.1.9`) | done |
 | 25 | Peer removal, notifications page with a counter, resizable columns, selected-folder tabs (`0.1.10`) | done |
+| 26 | Editable language files in the data directory, a language name in its own file, automatic catalog discovery (`0.1.11`) | done |
 
 ## How Syncthing works
 
@@ -358,6 +363,37 @@ The application is responsible for world files and starting the server, while
 port forwarding is configured separately. Leave the field empty if Porthole is
 not needed.
 
+## Interface languages
+
+The built-in catalogs (`locales/ru.json` and `locales/en.json`) are embedded
+in the build. At startup the application copies them to the data directory:
+`<data directory>/locales`, or `SyncMachineData/locales` in portable mode.
+The settings window has an “Open folder” button for these files, so they can
+be edited without GitHub or rebuilding.
+
+File format:
+
+```json
+{
+  "locale": "de",
+  "name": "Deutsch",
+  "messages": {
+    "ui.common.ok": "OK"
+  }
+}
+```
+
+`name` is the language name shown to users. `locale` is the language code and
+must match the file name. To add a language, copy `en.json` to a file with the
+desired code (for example, `de.json`), translate `messages` and put your own
+name into `name`. After a restart the language appears in settings and in the
+first-run wizard.
+
+A user catalog is layered over the built-in one: edits survive application
+updates, while keys that are not translated yet fall back to the built-in
+catalog and then to English. There is no hard-coded language list in the
+translations: the application discovers every catalog file in the directory.
+
 ## Custom plugins
 
 The core knows nothing about specific games. Everything game-specific lives in
@@ -493,9 +529,12 @@ fingerprint (TOFU). The previous version is kept in `_backup` during an update.
    trust is never transferred automatically by hostname because it is too easy to
    spoof.
 10. **Localization.** User-facing messages are not stored in code: the code refers
-    to keys and the texts live in `locales/<lang>.json`. Catalogs are discovered
-    automatically; missing keys fall back to English. The language is set through
-    `SYNCMACHINE_LANG` (default `ru`), and UI keys start with `ui.`.
+    to keys and the texts live in `locales/<lang>.json`. At startup the built-in
+    catalogs are copied to `<data>/locales`; that directory can be edited, and
+    its messages are layered over the built-in ones. Each language stores its
+    display name in its own `name` field, so the language list is discovered
+    automatically from the files. Missing keys fall back to English. The language
+    is set through `SYNCMACHINE_LANG` (default `ru`), and UI keys start with `ui.`.
 11. **Checks before actions.** A plugin declares checks; the core runs all of them
     in sequence without stopping at the first failure so the UI can show the full
     picture. An exception inside a check counts as a failure, not an application

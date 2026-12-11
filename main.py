@@ -33,9 +33,12 @@ from core.folder_service import SyncthingApi
 from core.i18n import (
     DEFAULT_LOCALE,
     LOCALE_ENV_VAR,
+    LOCALES_SUBDIR,
     available_locales,
     get_locale,
+    install_default_catalogs,
     set_locale,
+    set_user_locales_dir,
     tr,
 )
 from core.identity import Identity, load_or_create
@@ -96,6 +99,8 @@ def build_app(
 ) -> AppContext:
     """Собирает слои приложения и возвращает готовый контекст."""
     paths.ensure_app_home()
+    set_user_locales_dir(paths.app_home() / LOCALES_SUBDIR)
+    install_default_catalogs()
     setup_logging()
     app.setApplicationName(paths.APP_NAME)
     app.setApplicationDisplayName(paths.APP_NAME)

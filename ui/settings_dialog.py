@@ -61,6 +61,8 @@ class SettingsDialog(QDialog):
         self.api_key_edit = self.form.api_key_edit
         self.timeout_spin = self.form.timeout_spin
         self.language_combo = self.form.language_combo
+        self.locales_dir_edit = self.form.locales_dir_edit
+        self.locales_open_button = self.form.locales_open_button
         self.syncmeta_edit = self.form.syncmeta_edit
         self.syncmeta_browse = self.form.syncmeta_browse
         self.plugin_list = self.form.plugin_list

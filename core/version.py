@@ -6,5 +6,5 @@
 
 from __future__ import annotations
 
-APP_VERSION = "0.1.10"
-VERSION_TUPLE = (0, 1, 10, 0)
+APP_VERSION = "0.1.11"
+VERSION_TUPLE = (0, 1, 11, 0)

@@ -11,8 +11,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
-from PySide6.QtCore import Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -34,7 +34,14 @@ from core import paths
 from core.bootstrap import BootstrapConfig, portable_data_dir
 from core.config import DEFAULT_THEME, AppConfig, SyncthingConfig
 from core.errors import SyncMachineError
-from core.i18n import available_locales, get_locale, locale_name, tr
+from core.i18n import (
+    active_locales_dir,
+    available_locales,
+    get_locale,
+    install_default_catalogs,
+    locale_name,
+    tr,
+)
 from core.identity import Identity
 from core.plugin_base import FolderPlugin
 from core.sync_engine import SyncthingClient
@@ -115,6 +122,20 @@ class SettingsForm(QWidget):
         if index >= 0:
             self.language_combo.setCurrentIndex(index)
 
+        self.locales_dir_edit = QLineEdit(page)
+        self.locales_dir_edit.setReadOnly(True)
+        self.locales_dir_edit.setText(str(active_locales_dir()))
+        self.locales_open_button = QPushButton(tr("ui.main.open_folder"), page)
+        self.locales_open_button.clicked.connect(self._open_locales_dir)
+        locales_row = QWidget(page)
+        locales_layout = QHBoxLayout(locales_row)
+        locales_layout.setContentsMargins(0, 0, 0, 0)
+        locales_layout.addWidget(self.locales_dir_edit)
+        locales_layout.addWidget(self.locales_open_button)
+        locales_hint = QLabel(tr("ui.settings.locales_hint"), page)
+        locales_hint.setWordWrap(True)
+        locales_hint.setObjectName("hint")
+
         self.syncmeta_edit = QLineEdit(page)
         self.syncmeta_edit.setText(config.syncmeta_dir or str(paths.syncmeta_dir()))
         self.syncmeta_browse = QPushButton(tr("ui.common.browse"), page)
@@ -192,6 +213,8 @@ class SettingsForm(QWidget):
         close_hint.setObjectName("hint")
 
         form.addRow(tr("ui.settings.language"), self.language_combo)
+        form.addRow(tr("ui.settings.locales_dir"), locales_row)
+        form.addRow(locales_hint)
         form.addRow(tr("ui.settings.syncmeta_dir"), syncmeta_row)
         if self._bootstrap is not None:
             form.addRow(tr("ui.settings.data_dir"), data_row)
@@ -455,6 +478,12 @@ class SettingsForm(QWidget):
         """Показывает сообщение под полями."""
         self.status_label.setText(message)
         self.status_label.setStyleSheet("color: #f59e0b;" if error else "")
+
+    def _open_locales_dir(self) -> None:
+        """Открывает каталог переводов, чтобы файлы можно было править."""
+        directory = install_default_catalogs() or active_locales_dir()
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+            self.show_status(tr("ui.main.open_folder_failed", error=directory), error=True)
 
     def _browse_syncmeta(self) -> None:
         start = self.syncmeta_edit.text().strip() or str(paths.app_home())

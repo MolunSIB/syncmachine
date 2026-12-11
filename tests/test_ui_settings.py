@@ -57,6 +57,8 @@ def test_fields_are_prefilled(qtbot: QtBot) -> None:
     assert dialog.url_edit.text() == config.syncthing.url
     assert dialog.api_key_edit.text() == "secret"
     assert dialog.language_combo.currentData() == "en"
+    assert dialog.locales_dir_edit.text().endswith("locales")
+    assert dialog.locales_open_button.isEnabled()
     assert dialog.syncmeta_edit.text() == str(paths.syncmeta_dir())
     assert dialog.plugin_list.count() == 1
     assert "Minecraft Server" in dialog.plugin_list.item(0).text()

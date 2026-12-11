@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ import main as main_module
 from core.bootstrap import BootstrapConfig
 from core.config import AppConfig, SyncthingConfig, load_config, save_config
 from core.errors import ConfigError
-from core.i18n import get_locale, tr
+from core.i18n import get_locale, locale_name, tr
 from main import AppContext, build_app, run
 from ui.main_window import MainWindow
 
@@ -60,6 +61,53 @@ def test_build_app_uses_configured_locale(
     try:
         assert get_locale() == "en"
         assert tr("ui.main.folders") == "Folders"
+    finally:
+        context.window.close()
+
+
+def test_build_app_copies_locales_to_data_dir(
+    qapp: object,
+    app_home: Path,
+    tmp_path: Path,
+) -> None:
+    """При старте встроенные переводы появляются рядом с данными."""
+    context = build_app(qapp, plugins_dir=make_plugins_dir(tmp_path))  # type: ignore[arg-type]
+    try:
+        catalog = app_home / "locales" / "ru.json"
+        assert catalog.is_file()
+        data = json.loads(catalog.read_text(encoding="utf-8"))
+        assert data["name"] == "Русский"
+        assert "messages" in data
+    finally:
+        context.window.close()
+
+
+def test_build_app_discovers_custom_locale(
+    qapp: object,
+    app_home: Path,
+    tmp_path: Path,
+) -> None:
+    """Пользовательский язык из каталога данных доступен без правок кода."""
+    locales = app_home / "locales"
+    locales.mkdir()
+    (locales / "de.json").write_text(
+        json.dumps(
+            {
+                "locale": "de",
+                "name": "Deutsch",
+                "messages": {"ui.main.folders": "Ordner"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    save_config(AppConfig(locale="de"), app_home / "config.json")
+
+    context = build_app(qapp, plugins_dir=make_plugins_dir(tmp_path))  # type: ignore[arg-type]
+    try:
+        assert get_locale() == "de"
+        assert tr("ui.main.folders") == "Ordner"
+        assert locale_name("de") == "Deutsch"
     finally:
         context.window.close()
 

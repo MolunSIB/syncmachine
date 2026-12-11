@@ -37,8 +37,10 @@ def isolate_bootstrap(
 @pytest.fixture(autouse=True)
 def reset_locale() -> Iterator[None]:
     """Каждый тест начинает с языка по умолчанию."""
+    i18n.set_user_locales_dir(None)
     i18n.reset()
     yield
+    i18n.set_user_locales_dir(None)
     i18n.reset()
 
 

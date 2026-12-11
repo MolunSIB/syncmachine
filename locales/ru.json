@@ -1,5 +1,6 @@
 {
   "locale": "ru",
+  "name": "Русский",
   "messages": {
     "context.global_settings": "глобальных настройках",
     "context.folder": "папке «{label}»",
@@ -388,9 +389,6 @@
     "plugin.minecraft.log.started": "Сервер Minecraft запущен, PID {pid}",
     "plugin.minecraft.log.stopped": "Сервер Minecraft остановлен",
 
-    "locale.name.ru": "Русский",
-    "locale.name.en": "English",
-
     "ui.common.ok": "OK",
     "ui.common.cancel": "Отмена",
     "ui.common.save": "Сохранить",
@@ -673,6 +671,8 @@
     "ui.settings.api_key": "API-ключ",
     "ui.settings.timeout": "Таймаут, с",
     "ui.settings.language": "Язык",
+    "ui.settings.locales_dir": "Каталог языков",
+    "ui.settings.locales_hint": "Файлы ru.json и en.json лежат в этом каталоге: их можно править без пересборки. Чтобы добавить язык, положите сюда файл с кодом в имени (например, de.json) и заполните поле name — после перезапуска он появится в списке. Сообщения из файла накладываются поверх встроенных.",
     "ui.settings.syncmeta_dir": "Каталог _syncmeta",
     "ui.settings.plugins": "Плагины",
     "ui.settings.allow_unsigned": "Разрешать неподписанные плагины",
